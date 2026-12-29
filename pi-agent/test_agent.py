@@ -16,7 +16,8 @@ from unittest import mock
 
 import agent as agent_module
 from agent import Agent, Cloud, CloudError, check, read_minors, read_sync_start
-from fake_machine import ERROR, FakeMachine
+from fake_machine import ERROR, LOCKED, FakeMachine
+import machine as machine_module
 from machine import SRI_LANKA, Machine, MachineError
 
 CHINA = timezone(timedelta(hours=8))
@@ -261,6 +262,73 @@ class AgentTest(unittest.TestCase):
         with self.assertRaises(MachineError):
             machine.clock()
         machine.clock()
+
+    def later(self, seconds):
+        """Moves the machine module's clock forward."""
+        clock = time.monotonic
+        return mock.patch.object(machine_module.time, "monotonic", lambda: clock() + seconds)
+
+    def test_locked_machine_is_left_alone_until_it_opens(self):
+        for offers in (False, True):  # it is not known whether a locked machine still offers a login
+            with self.subTest(offers=offers):
+                self.fake.locked, self.fake.offer_login, self.fake.logins = True, offers, []
+                machine = self.new_agent().machine
+                with self.assertRaises(MachineError) as caught:
+                    machine.clock()
+                self.assertEqual(caught.exception.code, "login_failed")
+                self.assertIn("locked out the Pi. It opens in about 16 minutes", caught.exception.message)
+                sent = len(self.fake.logins)
+                self.assertNotIn(True, self.fake.logins)  # no password sent to a locked machine
+                with self.later(940), self.assertRaises(MachineError) as caught:
+                    machine.clock()
+                self.assertIn("locked out", caught.exception.message)
+                self.assertEqual(len(self.fake.logins), sent)  # not even asked
+                self.fake.locked, self.fake.offer_login = False, True
+                with self.later(949 + 31):
+                    machine.clock()  # by itself, without a restart
+
+    def test_still_locked_when_the_time_is_over(self):
+        self.fake.locked = True
+        machine = self.agent.machine
+        for seconds in (0, 1000):
+            with self.later(seconds), self.assertRaises(MachineError):
+                machine.clock()
+        self.assertEqual(self.fake.lock_checks, 2)
+        self.assertNotIn(True, self.fake.logins)
+
+    def test_lock_while_running(self):
+        self.agent.do_punches()
+        self.fake.locked, self.fake.offer_login = True, False
+        self.agent.do_punches()
+        self.cloud.queue.append(job())
+        self.agent.do_jobs()
+        self.assertEqual(self.cloud.asked[-1], "login_failed")
+        self.assertEqual(self.cloud.results, [])  # the job waits and uses no try
+        self.fake.locked, self.fake.offer_login = False, True
+        with self.later(1000):
+            self.agent.do_jobs()
+        self.assertEqual(self.cloud.results[0][1]["status"], "success")
+
+    def test_wrong_password_that_locks(self):
+        self.fake.lock_after = 1
+        machine = self.new_agent("wrong").machine
+        with self.assertRaises(MachineError) as caught:
+            machine.clock()
+        self.assertIn("locked out", caught.exception.message)
+        self.assertEqual(self.fake.wrong_logins, 1)
+
+    def test_strange_unlock_times(self):
+        for text, pause in (("", 600), ("soon", 600), ("0", 0), ("99999999", 3600)):
+            self.fake.locked = True
+            self.fake.lock_reply = LOCKED.replace("949", text)
+            self.assertEqual(self.agent.machine._lock_seconds(), pause)
+
+    def test_old_login_is_not_used_again(self):
+        self.agent.machine.clock()
+        self.fake.logins = []
+        with self.later(21):
+            self.agent.machine.clock()
+        self.assertEqual(self.fake.logins, [False, True])
 
     def test_password_changed_while_running(self):
         self.agent.machine.clock()

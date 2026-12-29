@@ -164,7 +164,7 @@ An ID that the owner linked is only looked for. The name on the machine stays.
 | Code | Meaning | What to do |
 |---|---|---|
 | `machine_offline` | No answer from the machine | Check power, cable and `MACHINE_URL` |
-| `login_failed` | Wrong user name or password | Correct the settings and restart the service. It waits 10 minutes between tries, because the machine locks out an address after several wrong logins |
+| `login_failed` | Wrong user name or password, or the machine has locked out the Pi (the message says which) | **Locked:** wait. The machine locks one IP address after several refused logins, even if the password is right. The agent asks how long the lock lasts, sends nothing until then and goes on by itself. **Wrong:** correct the settings and restart the service. It waits 10 minutes between tries |
 | `conflict` | The ID has another name on the machine | If it is the same person, the owner links that ID under **Advanced**. If not, link another ID or remove that user on the machine, then **Retry** |
 | `not_supported` | The machine does not list user management | Add users on the machine |
 | `name_too_long` | Longer than the machine allows | Shorten the name |

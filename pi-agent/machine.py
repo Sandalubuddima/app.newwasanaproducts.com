@@ -25,7 +25,11 @@ from urllib.request import parse_http_list, parse_keqv_list
 SRI_LANKA = timezone(timedelta(hours=5, minutes=30))
 USER_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 MAX_REPLY = 4 * 1024 * 1024
-LOGIN_PAUSE = 600  # seconds. Hikvision machines lock out an address after a few wrong logins.
+# The machine locks an address after a few refused logins, even when the password is right.
+LOGIN_PAUSE = 600  # seconds to wait after a refused login
+LOCK_MARGIN = 30  # extra seconds after the machine says the lock ends
+LONGEST_LOCK = 3600  # then ask the machine again
+LOGIN_REUSE = 20  # seconds. An expired login may count as a refused one, so do not get close to that.
 
 USER_INFO = "/ISAPI/AccessControl/UserInfo"
 NEW_USER = {
@@ -71,6 +75,9 @@ class Machine:
         self.challenge: dict[str, str] | None = None
         self.nonce_count = 0
         self.login_blocked_until = 0.0
+        self.login_problem = ""
+        self.login_works = False  # has the machine accepted a login since the last problem?
+        self.challenge_at = 0.0
         self.limits: dict | None = None
 
     # --- HTTP ---------------------------------------------------------------
@@ -78,6 +85,31 @@ class Machine:
     def _forget_login(self) -> None:
         self.challenge = None
         self.nonce_count = 0
+
+    def _pause_logins(self, seconds: float, problem: str) -> MachineError:
+        self._forget_login()
+        self.login_works = False
+        self.login_blocked_until = time.monotonic() + seconds
+        self.login_problem = problem
+        return MachineError("login_failed", problem)
+
+    def _lock_seconds(self) -> int | None:
+        """How long this address is still locked, None if it is not. Asks without a login."""
+        self._forget_login()
+        try:
+            _, reply, _ = self._send("GET", "/ISAPI/Security/userCheck", None)
+            fields = _xml(reply)
+        except MachineError:
+            return None
+        if fields.get("lockStatus") != "lock":
+            return None
+        seconds = fields.get("unlockTime", "")
+        return min(int(seconds), LONGEST_LOCK) if re.fullmatch(r"[0-9]{1,9}", seconds) else LOGIN_PAUSE
+
+    def _stop_if_locked(self) -> None:
+        seconds = self._lock_seconds()
+        if seconds is not None:
+            raise self._pause_logins(seconds + LOCK_MARGIN, _lock_text(seconds))
 
     def _login_header(self, method: str, path: str) -> str:
         c = self.challenge or {}
@@ -122,8 +154,10 @@ class Machine:
 
     def request(self, method: str, path: str, body: dict | bytes | None = None) -> tuple[int, bytes]:
         if time.monotonic() < self.login_blocked_until:
-            raise MachineError("login_failed")
+            raise MachineError("login_failed", self.login_problem)
         data = json.dumps(body, ensure_ascii=False).encode() if isinstance(body, dict) else body
+        if self.challenge and time.monotonic() - self.challenge_at > LOGIN_REUSE:
+            self._forget_login()
         had_login = self.challenge is not None
         status, reply, offer = self._send(method, path, data)
         # 401 means the request was not carried out, so sending it again is safe, also for add and delete.
@@ -134,14 +168,20 @@ class Machine:
         if status == 401:
             self._forget_login()
             if not _is_digest(offer):
+                self._stop_if_locked()
                 raise MachineError("machine_error", "The machine does not offer digest login")
             # Answer a new challenge once, never more: wrong logins lock the machine.
+            if not self.login_works:
+                self._stop_if_locked()  # After a start or a problem: do not log in to a locked machine.
             self.challenge = parse_keqv_list(parse_http_list(offer[7:]))
+            self.challenge_at = time.monotonic()
             status, reply, _ = self._send(method, path, data)
             if status == 401:
-                self._forget_login()
-                self.login_blocked_until = time.monotonic() + LOGIN_PAUSE
-                raise MachineError("login_failed")
+                seconds = self._lock_seconds()
+                if seconds is None:
+                    raise self._pause_logins(LOGIN_PAUSE, "Wrong user name or password")
+                raise self._pause_logins(max(seconds + LOCK_MARGIN, LOGIN_PAUSE), _lock_text(seconds))
+            self.login_works = True
         if len(reply) > MAX_REPLY:
             raise MachineError("machine_error", "The reply was too large")
         return status, reply
@@ -309,6 +349,10 @@ def fingerprint_count(user: dict) -> int | None:
     """How many fingerprints the machine says there are. None when it does not say."""
     count = user.get("numOfFP")
     return count if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 100 else None
+
+
+def _lock_text(seconds: int) -> str:
+    return f"The machine has locked out the Pi. It opens in about {seconds // 60 + 1} minutes"
 
 
 def _is_digest(offer: str) -> bool:

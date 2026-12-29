@@ -17,6 +17,14 @@ OK = {"statusCode": 1, "statusString": "OK", "subStatusCode": "ok"}
 ERROR = {"statusCode": 6, "statusString": "Invalid Content", "subStatusCode": "badParameters"}
 
 
+# The fields are exactly what the real machine answered to a locked Pi.
+LOCKED = (
+    '<userCheck version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+    "<statusValue>401</statusValue><statusString>Unauthorized</statusString><isActivated>true</isActivated>"
+    "<lockStatus>lock</lockStatus><unlockTime>949</unlockTime><retryLoginTime>0</retryLoginTime></userCheck>"
+)
+
+
 class FakeMachine:
     def __init__(self, port: int = 0, password: str = "secret-pass"):
         self.password = password
@@ -38,6 +46,10 @@ class FakeMachine:
         self.nonce = "n1"
         self.silent_expiry = True  # like the real one: an expired login gets a 401 without a new challenge
         self.offer_login = True
+        self.locked = False  # refuses every login, also with the right password
+        self.lock_reply = LOCKED
+        self.lock_after: int | None = None  # wrong logins
+        self.lock_checks = 0
         self.clock_off = timedelta(0)
         self.zone = ZONE
         self.time_mode = "manual"
@@ -53,7 +65,15 @@ class FakeMachine:
                     body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                     login = self.headers.get("Authorization")
                     fake.logins.append(login is not None)
-                    if not fake.login_ok(self.command, self.path, login):
+                    if self.path == "/ISAPI/Security/userCheck":
+                        fake.lock_checks += 1
+                        content = fake.lock_reply.encode() if fake.locked else b""
+                        self.send_response(401)
+                        self.send_header("Content-Length", str(len(content)))
+                        self.end_headers()
+                        self.wfile.write(content)
+                        return
+                    if not fake.login_ok(self.command, self.path, login) or fake.locked:
                         self.send_response(401)
                         expired = login is not None and f'nonce="{fake.nonce}"' not in login
                         if fake.offer_login and not (expired and fake.silent_expiry):
@@ -99,6 +119,7 @@ class FakeMachine:
         if got["response"] == expected and got["uri"] == path:
             return True
         self.wrong_logins += 1
+        self.locked = self.locked or self.wrong_logins == self.lock_after
         return False
 
     def add_punch(self, user_id: str, at: datetime, minor: int = 38, zone: timezone = ZONE):
