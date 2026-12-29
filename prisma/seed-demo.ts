@@ -92,8 +92,8 @@ async function main() {
       }
     }
   }
-  const { stored } = await recordPunches(gate.id, events, now);
-  console.log(`Demo data added: ${PEOPLE.length} employees, ${stored} punches.`);
+  const outcomes = await recordPunches(gate.id, events, now);
+  console.log(`Demo data added: ${PEOPLE.length} employees, ${outcomes.length} punches.`);
 }
 
 main()

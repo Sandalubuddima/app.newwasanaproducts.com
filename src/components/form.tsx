@@ -31,6 +31,7 @@ type FormDialogProps = {
   url: string;
   toBody: (form: FormData) => unknown;
   children: ReactNode;
+  submitLabel?: string;
   /** Another action such as delete or undo. `run` shows its result like a normal save. */
   extra?: (run: (action: () => Promise<RequestResult>, message: string) => void, pending: boolean) => ReactNode;
 };
@@ -48,7 +49,7 @@ export function FormDialog(props: FormDialogProps) {
   );
 }
 
-function FormBody({ title, description, method, url, toBody, children, extra, close }: FormDialogProps & { close: () => void }) {
+function FormBody({ title, description, method, url, toBody, children, submitLabel, extra, close }: FormDialogProps & { close: () => void }) {
   const { t } = useI18n();
   const router = useRouter();
   const [pending, setPending] = useState(false);
@@ -92,7 +93,7 @@ function FormBody({ title, description, method, url, toBody, children, extra, cl
           {t.cancel}
         </Button>
         <Button type="submit" disabled={pending}>
-          {t.save}
+          {submitLabel ?? t.save}
         </Button>
       </DialogFooter>
     </form>

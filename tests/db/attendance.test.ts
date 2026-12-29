@@ -25,8 +25,11 @@ describe("attendance storage", () => {
 
   it("stores each device event once and calculates the day", async () => {
     const events = [punch("a", `${DATE}T08:15`), punch("b", `${DATE}T18:00`)];
-    expect(await recordPunches(place.device.id, events, later)).toEqual({ stored: 2 });
-    expect(await recordPunches(place.device.id, events, later)).toEqual({ stored: 0 });
+    expect(await recordPunches(place.device.id, events, later)).toEqual([
+      { status: "accepted", flag: null },
+      { status: "accepted", flag: null },
+    ]);
+    expect(await recordPunches(place.device.id, events, later)).toEqual([{ status: "duplicate" }, { status: "duplicate" }]);
     expect(await day(place.employee.id)).toMatchObject({ status: "PRESENT", lateMinutes: 15, otMinutes: 60, final: true });
   });
 

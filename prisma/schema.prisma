@@ -118,18 +118,41 @@ model Employee {
   days          DailyAttendance[]
   corrections   AttendanceCorrection[]
   targets       DailyTarget[]
+  deviceLinks   DeviceUserLink[]
+}
+
+/// Another device user ID of the same person, for example after being enrolled again.
+/// Together with Employee.deviceUserId this decides whose punch it is.
+model DeviceUserLink {
+  deviceUserId String   @id
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([employeeId])
 }
 
 // ───────────── Attendance ─────────────
 
 model Device {
-  id           String       @id @default(cuid())
-  serial       String       @unique
-  name         String
-  active       Boolean      @default(true)
-  lastSeenAt   DateTime?    @db.Timestamptz(3)
-  createdAt    DateTime     @default(now())
-  punches      PunchEvent[]
+  id                 String       @id @default(cuid())
+  serial             String       @unique
+  name               String
+  active             Boolean      @default(true)
+  lastSeenAt         DateTime?    @db.Timestamptz(3)
+  /// SHA-256 of the API key. The key itself is never stored. Null = no working key.
+  keyHash            String?      @unique
+  keyCreatedAt       DateTime?    @db.Timestamptz(3)
+  /// Machine clock minus server clock, from the last heartbeat
+  clockOffsetSeconds Int?
+  createdAt          DateTime     @default(now())
+  punches            PunchEvent[]
+}
+
+/// A punch time that cannot be trusted until someone checks it
+enum PunchFlag {
+  FUTURE
+  OLD
 }
 
 /// Raw device data. A database trigger blocks UPDATE and DELETE.
@@ -141,10 +164,22 @@ model PunchEvent {
   deviceUserId String
   punchedAt    DateTime @db.Timestamptz(3)
   receivedAt   DateTime @default(now()) @db.Timestamptz(3)
+  /// Set on arrival. A flagged punch counts only after it is accepted in PunchReview.
+  flag         PunchFlag?
+  review       PunchReview?
 
   @@unique([deviceId, eventId])
   @@index([deviceUserId, punchedAt])
   @@index([punchedAt])
+}
+
+/// Someone's decision about a flagged punch. Separate, because PunchEvent is never edited.
+model PunchReview {
+  punchEventId String     @id
+  punchEvent   PunchEvent @relation(fields: [punchEventId], references: [id], onDelete: Restrict)
+  accepted     Boolean
+  byUserId     String
+  at           DateTime   @default(now()) @db.Timestamptz(3)
 }
 
 enum DayType {

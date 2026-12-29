@@ -1,0 +1,113 @@
+# Device API
+
+For the Raspberry Pi that reads the Hikvision DS-K1A8503EF and sends its punches to the attendance system.
+
+- Production: `https://app.newwasanaproducts.com`
+- All requests are `POST` with a JSON body.
+- An owner adds the machine on the **Devices** page and presses **Create key**. The key is shown once. Creating a new key stops the old one; **Revoke key** stops it without a replacement.
+
+```bash
+export URL="https://app.newwasanaproducts.com"
+export DEVICE_KEY="nwp_..."      # keep it in a file only the Pi's service can read
+```
+
+## Send punches: `/api/device/events`
+
+```bash
+curl -sS "$URL/api/device/events" \
+  -H "Authorization: Bearer $DEVICE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "events": [
+      { "event_id": "1042-1798511580", "device_user_id": "101", "punched_at": "2026-12-29T08:03:00+05:30" },
+      { "event_id": "1043-1798511640", "device_user_id": "102", "punched_at": "2026-12-29T08:04:00+05:30" }
+    ]
+  }'
+```
+
+| Field | Rule |
+|---|---|
+| `events` | 1 to 500 events |
+| `event_id` | 1–100 characters: letters, digits, `.` `_` `:` `-`. Unique per device, and the same every time this punch is sent |
+| `device_user_id` | String of 1–32 letters, digits, `-` or `_`: the employee's number on the machine |
+| `punched_at` | ISO 8601 **with an offset**, such as `+05:30` or `Z` |
+
+**Choosing `event_id`:** join the machine's serial number for the event and the punch time in Unix seconds (`1042-1798511580`). The serial number alone is not safe, because it can start again after the machine is reset.
+
+**Never send anything else.** An event with any other field (name, card number, picture, fingerprint data) is rejected and nothing from it is stored.
+
+Reply, always `200` when the batch was read:
+
+```json
+{
+  "accepted": 1,
+  "duplicate": 0,
+  "rejected": 1,
+  "results": [
+    { "index": 0, "event_id": "1042-1798511580", "status": "accepted" },
+    { "index": 1, "event_id": "1043-1798511640", "status": "rejected", "reason": "invalid_punched_at" }
+  ]
+}
+```
+
+`index` is the position in the batch. `event_id` is `null` if it was not valid.
+
+| Status | Meaning | What the Pi does |
+|---|---|---|
+| `accepted` | Stored | Done |
+| `duplicate` | Already stored earlier | Done |
+| `rejected` | Not stored, see `reason` | Log it. Sending it again unchanged will not help |
+
+| Reason | Meaning |
+|---|---|
+| `invalid_event_id`, `invalid_device_user_id`, `invalid_punched_at` | The field is missing or has the wrong form |
+| `unexpected_field` | The event has a field that is not allowed |
+| `invalid_event` | Not a JSON object |
+| `event_id_conflict` | This `event_id` was already used for a different punch |
+
+Two kinds of punch are accepted but wait for a manager on the **Check punches** page:
+
+- **Unknown `device_user_id`:** stored. When it is linked to an employee, past days are recalculated.
+- **Doubtful time:** the result has `"review": "future_time"` (more than 5 minutes ahead) or `"review": "old_time"` (more than 45 days ago). It does not count until someone accepts it.
+
+## Heartbeat: `/api/device/heartbeat`
+
+Send it every minute or two. A device that has been silent for 10 minutes shows as offline.
+
+```bash
+curl -sS "$URL/api/device/heartbeat" \
+  -H "Authorization: Bearer $DEVICE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "device_time": "2026-12-29T08:05:00+05:30" }'
+```
+
+`device_time` is the **fingerprint machine's** clock, not the Pi's. The Devices page warns when it is more than 2 minutes off.
+
+```json
+{ "server_time": "2026-12-29T02:35:01.120Z", "last_punched_at": "2026-12-29T02:34:00.000Z" }
+```
+
+`last_punched_at` is the newest punch stored for this device, or `null` if there are none. Punches flagged as future are left out. After a restart, read the machine's events from a little before this time; repeats come back as `duplicate`.
+
+## Errors
+
+The body is `{ "error": "<code>" }` and nothing from the request was stored.
+
+| HTTP | Code | What the Pi does |
+|---|---|---|
+| 400 | `invalid_json`, `invalid_body`, `too_many_events` | Fix the request; do not repeat it |
+| 401 | `invalid_key` | Key is wrong, replaced or revoked, or the device is turned off. Keep the punches and retry slowly |
+| 413 | `body_too_large` | Over 256 KB. Send fewer events |
+| 429 | `rate_limited` | Wait `Retry-After` seconds. The limit is 60 requests a minute per device |
+| 500 | `server_error` | Keep the punches and retry, waiting longer each time |
+
+Keep each punch on the Pi until it comes back as `accepted` or `duplicate`. Repeating a batch after a timeout is always safe.
+
+## Try it locally
+
+```bash
+DEVICE_KEY=nwp_... npm run device:simulate                       # today, up to now
+DEVICE_KEY=nwp_... npm run device:simulate -- --date 2026-12-28  # a full day
+```
+
+It sends one working day for users 101–108 (on time, late, OT, absent, forgot to punch out and so on) plus an unknown user 999. It only sends to localhost, because raw punches can never be deleted.

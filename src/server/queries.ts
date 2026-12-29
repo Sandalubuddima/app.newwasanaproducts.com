@@ -2,7 +2,7 @@ import type { AttendanceStatus, DayType } from "@/generated/prisma/client";
 import { isDeviceOnline } from "@/services/devices";
 import { overallProgress, targetProgress } from "@/services/targets";
 import { addDays, colomboDate, datesBetween, fromDbDate, monthRange, toDbDate, type DateString } from "@/services/time";
-import { ensureDays } from "./attendance";
+import { countedPunch, ensureDays } from "./attendance";
 import { db } from "./db";
 
 export type AttendanceRow = {
@@ -166,19 +166,15 @@ export async function getDashboard(now = new Date()) {
     }),
     // A night shift that started yesterday is still "in now".
     db.dailyAttendance.count({ where: { status: "IN", date: { gte: toDbDate(addDays(today, -1)) } } }),
-    db.punchEvent.findMany({ orderBy: { punchedAt: "desc" }, take: 8, include: { device: true } }),
+    db.punchEvent.findMany({
+      where: countedPunch,
+      orderBy: { punchedAt: "desc" },
+      take: 8, include: { device: true } }),
     db.device.findMany({ where: { active: true }, orderBy: { name: "asc" } }),
     getTargets(today),
     db.employee.count({ where: { active: true } }),
   ]);
-  const names = new Map(
-    (
-      await db.employee.findMany({
-        where: { deviceUserId: { in: punches.map((p) => p.deviceUserId) } },
-        select: { deviceUserId: true, name: true },
-      })
-    ).map((e) => [e.deviceUserId, e.name]),
-  );
+  const names = await namesByDeviceUserId(punches.map((p) => p.deviceUserId));
 
   const days = datesBetween(weekStart, today).map((date) => {
     const rows = week.filter((r) => fromDbDate(r.date) === date);
@@ -232,5 +228,78 @@ export function getEmployeeOptions() {
   return db.employee.findMany({
     select: { id: true, employeeNo: true, name: true, active: true },
     orderBy: [{ active: "desc" }, { employeeNo: "asc" }],
+  });
+}
+
+async function namesByDeviceUserId(ids: string[]): Promise<Map<string, string>> {
+  const [employees, links] = await Promise.all([
+    db.employee.findMany({ where: { deviceUserId: { in: ids } }, select: { deviceUserId: true, name: true } }),
+    db.deviceUserLink.findMany({ where: { deviceUserId: { in: ids } }, include: { employee: { select: { name: true } } } }),
+  ]);
+  return new Map([
+    ...employees.map((e) => [e.deviceUserId, e.name] as const),
+    ...links.map((l) => [l.deviceUserId, l.employee.name] as const),
+  ]);
+}
+
+/** Device user IDs that have punches but belong to nobody. */
+export function getUnmatched() {
+  return db.$queryRaw<{ deviceUserId: string; count: number; first: Date; last: Date; devices: string }[]>`
+    SELECT p."deviceUserId", count(*)::int AS "count", min(p."punchedAt") AS "first", max(p."punchedAt") AS "last",
+           string_agg(DISTINCT d."name", ', ') AS "devices"
+    FROM "PunchEvent" p JOIN "Device" d ON d."id" = p."deviceId"
+    WHERE NOT EXISTS (SELECT 1 FROM "Employee" e WHERE e."deviceUserId" = p."deviceUserId")
+      AND NOT EXISTS (SELECT 1 FROM "DeviceUserLink" l WHERE l."deviceUserId" = p."deviceUserId")
+    GROUP BY p."deviceUserId"
+    ORDER BY max(p."punchedAt") DESC`;
+}
+
+export async function hasPunchesToCheck(): Promise<boolean> {
+  const [unmatched, flagged] = await Promise.all([
+    getUnmatched(),
+    db.punchEvent.findFirst({ where: { flag: { not: null }, review: null }, select: { id: true } }),
+  ]);
+  return unmatched.length > 0 || flagged !== null;
+}
+
+/** Flagged punches nobody has decided on, grouped by device, problem and date. */
+export async function getFlagged() {
+  const punches = await db.punchEvent.findMany({
+    where: { flag: { not: null }, review: null },
+    include: { device: { select: { name: true } } },
+    orderBy: [{ punchedAt: "desc" }, { id: "asc" }],
+    take: 500,
+  });
+  const names = await namesByDeviceUserId([...new Set(punches.map((p) => p.deviceUserId))]);
+  const groups = new Map<
+    string,
+    {
+      key: string;
+      flag: "FUTURE" | "OLD";
+      date: DateString;
+      deviceName: string;
+      punches: { id: string; who: string | null; deviceUserId: string; punchedAt: Date; receivedAt: Date }[];
+    }
+  >();
+  for (const p of punches) {
+    const date = colomboDate(p.punchedAt);
+    const key = `${p.deviceId}|${p.flag}|${date}`;
+    const group = groups.get(key) ?? { key, flag: p.flag!, date, deviceName: p.device.name, punches: [] };
+    group.punches.push({
+      id: p.id,
+      who: names.get(p.deviceUserId) ?? null,
+      deviceUserId: p.deviceUserId,
+      punchedAt: p.punchedAt,
+      receivedAt: p.receivedAt,
+    });
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
+export function getDeviceLinks() {
+  return db.deviceUserLink.findMany({
+    include: { employee: { select: { employeeNo: true, name: true } } },
+    orderBy: { createdAt: "desc" },
   });
 }

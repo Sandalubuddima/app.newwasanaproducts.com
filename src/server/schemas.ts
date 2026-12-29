@@ -9,10 +9,12 @@ const localDateTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).transform(clockToMinute);
 const reason = z.string().trim().min(3).max(500);
 const id = z.string().min(1).max(64);
+/** Letters, digits, - and _ only, so a person's name cannot be sent as an ID. */
+export const deviceUserId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,32}$/);
 
 export const employeeSchema = z.object({
   employeeNo: text(30),
-  deviceUserId: text(30),
+  deviceUserId,
   name: text(120),
   // Old NIC: 9 digits + V/X. New NIC: 12 digits.
   nic: z
@@ -85,3 +87,10 @@ export const userSchema = z.object({
   /** Empty = keep the current password */
   password: z.union([z.literal(""), z.string().min(10).max(128)]).nullish(),
 });
+
+export const newDeviceSchema = z.object({ name: text(60), serial: text(60) });
+export const deviceSchema = z.object({ name: text(60), active: z.boolean() });
+
+export const linkSchema = z.object({ deviceUserId, employeeId: id });
+export const unlinkSchema = z.object({ deviceUserId });
+export const reviewSchema = z.object({ punchIds: z.array(id).min(1).max(500), accepted: z.boolean() });

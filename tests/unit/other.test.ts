@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { toCsv } from "@/services/csv";
 import { assertDemoAllowed } from "@/services/demo-guard";
-import { isDeviceOnline } from "@/services/devices";
+import { flagPunchTime, isClockOff, isDeviceOnline } from "@/services/devices";
+import { createRateLimiter } from "@/server/rate-limit";
 import { can } from "@/services/permissions";
 import { overallProgress, targetProgress } from "@/services/targets";
 import { addMonths, colomboDate, isDateString, monthRange, parseLocalDateTime } from "@/services/time";
@@ -58,6 +59,26 @@ describe("device", () => {
     expect(isDeviceOnline(new Date("2026-12-29T09:55:00Z"), now)).toBe(true);
     expect(isDeviceOnline(new Date("2026-12-29T09:49:00Z"), now)).toBe(false);
     expect(isDeviceOnline(null, now)).toBe(false);
+  });
+  it("warns only when the clock is more than 2 minutes off", () => {
+    expect([null, 0, 120, -120].map(isClockOff)).toEqual([false, false, false, false]);
+    expect([121, -121].map(isClockOff)).toEqual([true, true]);
+  });
+  it("flags future and very old punch times", () => {
+    const now = new Date("2026-12-29T10:00:00Z");
+    expect(flagPunchTime(new Date("2026-12-29T10:05:00Z"), now)).toBeNull();
+    expect(flagPunchTime(new Date("2026-12-29T10:05:01Z"), now)).toBe("FUTURE");
+    expect(flagPunchTime(new Date("2026-11-15T10:00:00Z"), now)).toBeNull();
+    expect(flagPunchTime(new Date("2026-11-14T09:59:59Z"), now)).toBe("OLD");
+  });
+});
+
+describe("rate limiter", () => {
+  it("blocks after the limit and frees up in the next window", () => {
+    const hit = createRateLimiter(2, 60_000);
+    expect([hit("a", 0), hit("a", 1), hit("a", 30_000)]).toEqual([0, 0, 30]);
+    expect(hit("b", 30_000)).toBe(0);
+    expect(hit("a", 60_000)).toBe(0);
   });
 });
 

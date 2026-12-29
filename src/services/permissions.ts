@@ -8,7 +8,8 @@ export type Permission =
   | "attendance:write"
   | "targets:write"
   | "audit:view"
-  | "users:manage";
+  | "users:manage"
+  | "devices:manage";
 
 const MANAGER: Permission[] = [
   "view",
@@ -21,7 +22,7 @@ const MANAGER: Permission[] = [
 ];
 
 const GRANTS: Record<Role, readonly Permission[]> = {
-  OWNER: [...MANAGER, "users:manage"],
+  OWNER: [...MANAGER, "users:manage", "devices:manage"],
   MANAGER,
   ACCOUNTANT: ["view", "export", "audit:view"],
 };

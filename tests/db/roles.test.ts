@@ -2,6 +2,11 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as correction from "@/app/api/attendance/correction/route";
 import * as exportCsv from "@/app/api/attendance/export/route";
 import * as recalculate from "@/app/api/attendance/recalculate/route";
+import * as deviceKey from "@/app/api/devices/[id]/key/route";
+import * as deviceItem from "@/app/api/devices/[id]/route";
+import * as devices from "@/app/api/devices/route";
+import * as punchLink from "@/app/api/punches/link/route";
+import * as punchReview from "@/app/api/punches/review/route";
 import * as employees from "@/app/api/employees/route";
 import * as employee from "@/app/api/employees/[id]/route";
 import * as holidays from "@/app/api/holidays/route";
@@ -36,6 +41,9 @@ const WRITES = [
   ["PUT /products/:id", product.PUT, "PUT"],
   ["POST /targets", targets.POST, "POST"],
   ["PUT /targets/:id", target.PUT, "PUT"],
+  ["POST /punches/link", punchLink.POST, "POST"],
+  ["DELETE /punches/link", punchLink.DELETE, "DELETE"],
+  ["POST /punches/review", punchReview.POST, "POST"],
 ] as const;
 const DELETES = [
   ["DELETE /holidays/:id", holiday.DELETE],
@@ -44,6 +52,8 @@ const DELETES = [
 const OWNER_ONLY = [
   ["POST /users", users.POST, "POST"],
   ["PUT /users/:id", user.PUT, "PUT"],
+  ["POST /devices", devices.POST, "POST"],
+  ["PUT /devices/:id", deviceItem.PUT, "PUT"],
 ] as const;
 
 describe("role access", () => {
@@ -73,6 +83,16 @@ describe("role access", () => {
     expect((await call(handler, method, { body: {}, cookie: cookies.MANAGER })).status).toBe(403);
     expect((await call(handler, method, { body: {}, cookie: cookies.ACCOUNTANT })).status).toBe(403);
     expect((await call(handler, method, { body: {}, cookie: cookies.OWNER })).status).toBe(400);
+  });
+
+  it.each([
+    ["POST", deviceKey.POST],
+    ["DELETE", deviceKey.DELETE],
+  ])("%s /devices/:id/key: owner only", async (method, handler) => {
+    expect((await call(handler, method, { id: "none" })).status).toBe(401);
+    expect((await call(handler, method, { id: "none", cookie: cookies.MANAGER })).status).toBe(403);
+    expect((await call(handler, method, { id: "none", cookie: cookies.ACCOUNTANT })).status).toBe(403);
+    expect((await call(handler, method, { id: "none", cookie: cookies.OWNER })).status).toBe(404);
   });
 
   it("lets every role export, but nobody who is signed out", async () => {

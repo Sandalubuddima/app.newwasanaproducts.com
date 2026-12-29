@@ -1,4 +1,4 @@
-import { Clock, Fingerprint, LogIn, TriangleAlert, UserX, Wifi, WifiOff, type LucideIcon } from "lucide-react";
+import { ChevronRight, Clock, Fingerprint, LogIn, TriangleAlert, UserX, Wifi, WifiOff, type LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { Message } from "@/components/message";
@@ -7,8 +7,9 @@ import { WeekChart } from "@/components/week-chart";
 import { dayAndMonth, shortDate } from "@/i18n/format";
 import { getI18n } from "@/i18n/server";
 import { cn } from "@/lib/utils";
-import { getDashboard } from "@/server/queries";
+import { getDashboard, hasPunchesToCheck } from "@/server/queries";
 import { requirePage } from "@/server/session";
+import { can } from "@/services/permissions";
 import { colomboDate, colomboTime, formatDuration } from "@/services/time";
 
 function Tile({
@@ -44,8 +45,9 @@ function Tile({
 }
 
 export default async function DashboardPage() {
-  await requirePage();
-  const [{ t, lang }, data] = await Promise.all([getI18n(), getDashboard()]);
+  const user = await requirePage();
+  const canCheck = can(user.role, "attendance:write");
+  const [{ t, lang }, data, toCheck] = await Promise.all([getI18n(), getDashboard(), canCheck ? hasPunchesToCheck() : false]);
   const day = `/attendance?date=${data.today}`;
   const when = (instant: Date) => {
     const date = colomboDate(instant);
@@ -58,6 +60,17 @@ export default async function DashboardPage() {
       <PageHeader title={t.dashboard}>
         <p className="text-muted-foreground">{shortDate(data.today, lang)}</p>
       </PageHeader>
+
+      {toCheck && (
+        <Link
+          href="/punches"
+          className="mb-3 flex min-h-12 items-center gap-3 rounded-xl border border-accent bg-accent/20 px-4 py-2 font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+        >
+          <TriangleAlert aria-hidden className="size-5 shrink-0" />
+          {t.punchesToCheck}
+          <ChevronRight aria-hidden className="ml-auto size-5 shrink-0" />
+        </Link>
+      )}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Tile

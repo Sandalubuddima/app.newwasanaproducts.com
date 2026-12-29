@@ -4,7 +4,9 @@ import {
   CalendarClock,
   CircleUser,
   ClipboardCheck,
+  ClipboardList,
   Ellipsis,
+  Fingerprint,
   History,
   LayoutDashboard,
   Target,
@@ -29,6 +31,8 @@ const MAIN: Item[] = [
 ];
 const REST: Item[] = [
   { href: "/shifts", label: "shiftsHolidays", icon: CalendarClock },
+  { href: "/punches", label: "checkPunches", icon: ClipboardList, needs: "attendance:write" },
+  { href: "/devices", label: "devices", icon: Fingerprint, needs: "devices:manage" },
   { href: "/users", label: "users", icon: UserCog, needs: "users:manage" },
   { href: "/audit", label: "auditLog", icon: History, needs: "audit:view" },
   { href: "/account", label: "account", icon: CircleUser },

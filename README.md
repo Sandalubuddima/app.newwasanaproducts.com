@@ -54,17 +54,20 @@ Calculated by `src/services/attendance.ts` (pure functions, tested in `tests/uni
 `PunchEvent` and `AuditLog` are append only, enforced by database triggers. `DailyAttendance` can be rebuilt at any time.
 Days are calculated when punches arrive and when a page is opened; no scheduled job is needed.
 
+An employee can have more than one device user ID: use **Check punches → Link** when someone is enrolled again, so punches with the old number still count.
+
 ## Roles
 
 | | Owner | Manager | Accountant |
 |---|---|---|---|
-| View everything except users, export CSV | ✓ | ✓ | ✓ |
+| View attendance, employees, shifts, targets and the change log, export CSV | ✓ | ✓ | ✓ |
 | Edit employees, shifts, holidays, targets; correct attendance | ✓ | ✓ | |
-| Manage users | ✓ | | |
+| Link unmatched IDs, review doubtful punch times | ✓ | ✓ | |
+| Manage users and devices | ✓ | | |
 
 Rules are in `src/services/permissions.ts` and checked on the server for every page and API route.
 
 ## Next steps
 
-- **Device connection:** call `recordPunches()` in `src/server/attendance.ts`. It ignores events already stored, marks the device as seen and recalculates the affected days.
+- **Raspberry Pi program:** reads the Hikvision machine and calls the API in [docs/DEVICE_API.md](docs/DEVICE_API.md).
 - **Payroll:** read `DailyAttendance` (whole minutes per employee and day) and add salary tables keyed on `employeeId`.

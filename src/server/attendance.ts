@@ -1,5 +1,6 @@
-import type { AttendanceCorrection, DailyAttendance, Shift } from "@/generated/prisma/client";
+import type { AttendanceCorrection, DailyAttendance, Prisma, PunchFlag, Shift } from "@/generated/prisma/client";
 import { calculateDay } from "@/services/attendance";
+import { flagPunchTime } from "@/services/devices";
 import {
   addDays,
   colomboDate,
@@ -32,7 +33,27 @@ export function attendanceTransaction<T>(run: (tx: Tx) => Promise<T>): Promise<T
   );
 }
 
-type Person = { id: string; deviceUserId: string; joinDate: Date; inactiveSince: Date | null; createdAt: Date };
+type Person = {
+  id: string;
+  deviceUserId: string;
+  deviceLinks: { deviceUserId: string }[];
+  joinDate: Date;
+  inactiveSince: Date | null;
+  createdAt: Date;
+};
+
+const withLinks = { deviceLinks: { select: { deviceUserId: true } } } as const;
+
+/** Every device user ID that belongs to this person. */
+const deviceIds = (p: Pick<Person, "deviceUserId" | "deviceLinks">) => [
+  p.deviceUserId,
+  ...p.deviceLinks.map((l) => l.deviceUserId),
+];
+
+/** Punches that count: a flagged time counts only once someone has accepted it. */
+export const countedPunch = {
+  OR: [{ flag: null }, { review: { accepted: true } }],
+} satisfies Prisma.PunchEventWhereInput;
 
 /**
  * The first day each employee is expected. Without this, the days before the system was
@@ -40,11 +61,11 @@ type Person = { id: string; deviceUserId: string; joinDate: Date; inactiveSince:
  */
 async function trackingStarts(tx: Tx, people: Person[]): Promise<Map<string, DateString>> {
   const [firstPunch, firstCorrection, punches, corrections] = await Promise.all([
-    tx.punchEvent.aggregate({ _min: { punchedAt: true } }),
+    tx.punchEvent.aggregate({ where: countedPunch, _min: { punchedAt: true } }),
     tx.attendanceCorrection.aggregate({ _min: { date: true } }),
     tx.punchEvent.groupBy({
       by: ["deviceUserId"],
-      where: { deviceUserId: { in: people.map((p) => p.deviceUserId) } },
+      where: { deviceUserId: { in: people.flatMap(deviceIds) }, ...countedPunch },
       _min: { punchedAt: true },
     }),
     tx.attendanceCorrection.groupBy({
@@ -64,7 +85,7 @@ async function trackingStarts(tx: Tx, people: Person[]): Promise<Map<string, Dat
   const starts = new Map<string, DateString>();
   if (!systemStart) return starts;
   for (const p of people) {
-    const known = earliest(colomboDate(p.createdAt), punchDate.get(p.deviceUserId), correctionDate.get(p.id))!;
+    const known = earliest(colomboDate(p.createdAt), ...deviceIds(p).map((id) => punchDate.get(id)), correctionDate.get(p.id))!;
     starts.set(p.id, [fromDbDate(p.joinDate), systemStart, known].sort().at(-1)!);
   }
   return starts;
@@ -90,7 +111,10 @@ export async function recalculate(tx: Tx, options: RecalculateOptions): Promise<
   if (from > to) return;
 
   const dates = datesBetween(from, to);
-  const employees = await tx.employee.findMany({ where: employeeIds ? { id: { in: employeeIds } } : {} });
+  const employees = await tx.employee.findMany({
+    where: employeeIds ? { id: { in: employeeIds } } : {},
+    include: withLinks,
+  });
   const ids = employees.map((e) => e.id);
   const range = { gte: toDbDate(from), lte: toDbDate(to) };
   const [shifts, holidays, stored, corrections, punches, starts] = await Promise.all([
@@ -102,7 +126,8 @@ export async function recalculate(tx: Tx, options: RecalculateOptions): Promise<
     tx.attendanceCorrection.findMany({ where: { employeeId: { in: ids }, date: range } }),
     tx.punchEvent.findMany({
       where: {
-        deviceUserId: { in: employees.map((e) => e.deviceUserId) },
+        ...countedPunch,
+        deviceUserId: { in: employees.flatMap(deviceIds) },
         punchedAt: { gte: instantAt(addDays(from, -1)), lt: instantAt(addDays(to, 3)) },
       },
       select: { deviceUserId: true, punchedAt: true },
@@ -126,7 +151,7 @@ export async function recalculate(tx: Tx, options: RecalculateOptions): Promise<
   const toCreate: Omit<DailyAttendance, "id">[] = [];
   const toDelete: string[] = [];
   for (const employee of employees) {
-    const punchTimes = punchesByUser.get(employee.deviceUserId) ?? [];
+    const punchTimes = deviceIds(employee).flatMap((id) => punchesByUser.get(id) ?? []);
     const shiftOn = (date: DateString) => {
       const fixed = useCurrentShift && date >= from ? undefined : storedByDay.get(key(employee.id, date))?.shiftId;
       return shiftById.get(fixed ?? employee.shiftId)!;
@@ -176,6 +201,7 @@ export async function ensureDays(options: {
 
   const employees = await db.employee.findMany({
     where: options.employeeIds ? { id: { in: options.employeeIds } } : {},
+    include: withLinks,
   });
   const [starts, rows] = await Promise.all([
     trackingStarts(db, employees),
@@ -214,35 +240,81 @@ export async function backfillBeforeShiftChange(employeeId: string): Promise<voi
   await ensureDays({ from: addDays(today, -SHIFT_CHANGE_BACKFILL_DAYS), to: today, employeeIds: [employeeId] });
 }
 
+export type PunchInput = { eventId: string; deviceUserId: string; punchedAt: Date };
+export type PunchOutcome =
+  | { status: "accepted"; flag: PunchFlag | null }
+  | { status: "duplicate" }
+  /** The same event ID was already used for a different punch. */
+  | { status: "conflict" };
+
 /**
- * Stores raw punches from a device and updates the affected days.
+ * Stores raw punches from a device and updates the affected days. Returns one outcome per event.
  * Safe to call again with the same events: event_id is unique per device.
  */
-export async function recordPunches(
-  deviceId: string,
-  events: { eventId: string; deviceUserId: string; punchedAt: Date }[],
-  now = new Date(),
-): Promise<{ stored: number }> {
+export async function recordPunches(deviceId: string, events: PunchInput[], now = new Date()): Promise<PunchOutcome[]> {
   return attendanceTransaction(async (tx) => {
     await tx.device.update({ where: { id: deviceId }, data: { lastSeenAt: now } });
-    if (events.length === 0) return { stored: 0 };
-    const { count } = await tx.punchEvent.createMany({
-      data: events.map((e) => ({ ...e, deviceId, receivedAt: now })),
-      skipDuplicates: true,
+
+    const stored = await tx.punchEvent.findMany({
+      where: { deviceId, eventId: { in: events.map((e) => e.eventId) } },
+      select: { eventId: true, deviceUserId: true, punchedAt: true },
     });
-    const employees = await tx.employee.findMany({
-      where: { deviceUserId: { in: [...new Set(events.map((e) => e.deviceUserId))] } },
-      select: { id: true },
+    const known = new Map<string, PunchInput>(stored.map((e) => [e.eventId, e]));
+    const added: (PunchInput & { flag: PunchFlag | null })[] = [];
+    const outcomes = events.map((event): PunchOutcome => {
+      const same = known.get(event.eventId);
+      if (same) {
+        const identical =
+          same.deviceUserId === event.deviceUserId && same.punchedAt.getTime() === event.punchedAt.getTime();
+        return { status: identical ? "duplicate" : "conflict" };
+      }
+      known.set(event.eventId, event);
+      const flag = flagPunchTime(event.punchedAt, now);
+      added.push({ ...event, flag });
+      return { status: "accepted", flag };
     });
-    const dates = events.map((e) => colomboDate(e.punchedAt)).sort();
-    await recalculate(tx, {
-      from: addDays(dates[0], -1),
-      to: addDays(dates.at(-1)!, 1),
-      employeeIds: employees.map((e) => e.id),
-      now,
-    });
-    return { stored: count };
+
+    if (added.length) {
+      await tx.punchEvent.createMany({ data: added.map((e) => ({ ...e, deviceId, receivedAt: now })) });
+      await recalculateForPunches(tx, added.filter((e) => e.flag === null), now);
+    }
+    return outcomes;
   });
+}
+
+/** Recalculates the days these punches can change: their own date and one either side. */
+export async function recalculateForPunches(
+  tx: Tx,
+  punches: { deviceUserId: string; punchedAt: Date }[],
+  now: Date,
+): Promise<void> {
+  if (punches.length === 0) return;
+  const ids = [...new Set(punches.map((p) => p.deviceUserId))];
+  const employees = await tx.employee.findMany({
+    where: { OR: [{ deviceUserId: { in: ids } }, { deviceLinks: { some: { deviceUserId: { in: ids } } } }] },
+    select: { id: true },
+  });
+  const dates = punches.map((p) => colomboDate(p.punchedAt)).sort();
+  await recalculate(tx, {
+    from: addDays(dates[0], -1),
+    to: addDays(dates.at(-1)!, 1),
+    employeeIds: employees.map((e) => e.id),
+    now,
+  });
+}
+
+/** After a device user ID is given to, or taken from, an employee: rebuild everything since its first punch. */
+export async function recalculateSinceFirstPunch(
+  tx: Tx,
+  employeeId: string,
+  deviceUserId: string,
+  now = new Date(),
+): Promise<void> {
+  const first = await tx.punchEvent.aggregate({ where: { deviceUserId, ...countedPunch }, _min: { punchedAt: true } });
+  if (!first._min.punchedAt) return;
+  const { joinDate } = await tx.employee.findUniqueOrThrow({ where: { id: employeeId } });
+  const from = [addDays(colomboDate(first._min.punchedAt), -1), fromDbDate(joinDate)].sort()[1];
+  await recalculate(tx, { from, to: colomboDate(now), employeeIds: [employeeId], now });
 }
 
 type CorrectionInput = { employeeId: string; date: DateString; inAt: string; outAt: string | null; reason: string };

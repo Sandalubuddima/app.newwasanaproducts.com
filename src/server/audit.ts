@@ -4,8 +4,8 @@ import type { Tx } from "./db";
 export type Actor = { id: string; name: string };
 
 type Entry = {
-  action: "create" | "update" | "delete" | "correct" | "uncorrect" | "recalculate";
-  entity: "employee" | "shift" | "holiday" | "attendance" | "product" | "target" | "user";
+  action: "create" | "update" | "delete" | "correct" | "uncorrect" | "recalculate" | "create_key" | "revoke_key" | "link" | "unlink" | "accept" | "ignore";
+  entity: "employee" | "shift" | "holiday" | "attendance" | "product" | "target" | "user" | "device" | "punch";
   entityId: string;
   label: string;
   reason?: string;
