@@ -13,3 +13,6 @@ next-env.d.ts
 # secrets: only the placeholder file is committed
 .env*
 !.env.example
+
+# Python
+__pycache__/

@@ -14,7 +14,8 @@ export const deviceUserId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,32}$/);
 
 export const employeeSchema = z.object({
   employeeNo: text(30),
-  deviceUserId,
+  /** Owner only: a user who already exists on the machine. Normally the ID is generated. */
+  linkDeviceUserId: z.union([z.literal("").transform(() => null), deviceUserId]).nullish(),
   name: text(120),
   // Old NIC: 9 digits + V/X. New NIC: 12 digits.
   nic: z
@@ -27,7 +28,6 @@ export const employeeSchema = z.object({
   phone: z.string().trim().regex(/^(\+?[\d ]{9,15})?$/).nullish().transform((v) => v || null),
   job: optionalText(80),
   joinDate: date,
-  active: z.boolean(),
   shiftId: id,
   /** When the shift changes: the first day that uses the new one. */
   shiftFrom: date.nullish(),
@@ -94,3 +94,5 @@ export const deviceSchema = z.object({ name: text(60), active: z.boolean() });
 export const linkSchema = z.object({ deviceUserId, employeeId: id });
 export const unlinkSchema = z.object({ deviceUserId });
 export const reviewSchema = z.object({ punchIds: z.array(id).min(1).max(500), accepted: z.boolean() });
+
+export const activeSchema = z.object({ active: z.boolean() });

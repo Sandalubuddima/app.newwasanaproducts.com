@@ -94,10 +94,10 @@ describe("attendance storage", () => {
     );
     const { workingDays } = place.shift;
     const lateShift = await db.shift.create({ data: { name: "Late", startMinute: 540, endMinute: 1080, workingDays } });
-    const { employeeNo, deviceUserId, name } = place.employee;
-    await updateEmployee(actor, place.employee.id, {
-      employeeNo, deviceUserId, name, nic: null, phone: null, job: null,
-      joinDate: "2020-01-01", active: true, shiftId: lateShift.id, shiftFrom: addDays(today, -3),
+    const { employeeNo, name } = place.employee;
+    await updateEmployee({ ...actor, role: "MANAGER" }, place.employee.id, {
+      employeeNo, name, nic: null, phone: null, job: null,
+      joinDate: "2020-01-01", shiftId: lateShift.id, shiftFrom: addDays(today, -3),
     });
     expect(await day(place.employee.id, old)).toMatchObject({ shiftId: place.shift.id, lateMinutes: 60 });
     expect(await day(place.employee.id, recent)).toMatchObject({ shiftId: lateShift.id, lateMinutes: 0 });

@@ -5,6 +5,9 @@ export const FUTURE_LIMIT_MS = 5 * 60_000;
 /** Older punches are flagged: usually a machine clock that was reset. */
 export const OLD_LIMIT_MS = 45 * 86_400_000;
 
+/** The Pi asks for jobs every 10 seconds, so a minute of silence means it is offline. */
+export const PI_ONLINE_MS = 60_000;
+
 export const DEVICE_ONLINE_MS = 10 * 60_000;
 
 export function isDeviceOnline(lastSeenAt: Date | null, now: Date): boolean {
@@ -19,4 +22,8 @@ export function flagPunchTime(punchedAt: Date, now: Date): "FUTURE" | "OLD" | nu
   const age = now.getTime() - punchedAt.getTime();
   if (age < -FUTURE_LIMIT_MS) return "FUTURE";
   return age > OLD_LIMIT_MS ? "OLD" : null;
+}
+
+export function isPiOnline(piSeenAt: Date | null, now: Date): boolean {
+  return piSeenAt !== null && now.getTime() - piSeenAt.getTime() <= PI_ONLINE_MS;
 }

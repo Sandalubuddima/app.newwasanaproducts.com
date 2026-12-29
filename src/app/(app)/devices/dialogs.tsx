@@ -134,3 +134,21 @@ export function RevokeKeyButton({ device }: { device: DeviceInfo }) {
     </ConfirmButton>
   );
 }
+
+export function SendAllButton({ device }: { device: DeviceInfo }) {
+  const { t } = useI18n();
+  return (
+    <ConfirmButton
+      trigger={<Button variant="outline" size="sm" />}
+      title={`${t.sendAll} · ${device.name}`}
+      description={t.sendAllHelp}
+      confirmLabel={t.sendAll}
+      doneMessage={t.queued}
+      destructive={false}
+      method="POST"
+      url={`/api/devices/${device.id}/sync`}
+    >
+      {t.sendAll}
+    </ConfirmButton>
+  );
+}

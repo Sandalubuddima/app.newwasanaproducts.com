@@ -18,10 +18,12 @@ type Props = {
   method: "POST" | "DELETE";
   url: string;
   body?: unknown;
+  /** false = nothing is lost, so the button is not red */
+  destructive?: boolean;
 };
 
 /** Asks first, then calls our API and refreshes the page. */
-export function ConfirmButton({ trigger, children, title, description, confirmLabel, doneMessage, method, url, body }: Props) {
+export function ConfirmButton({ trigger, children, title, description, confirmLabel, doneMessage, method, url, body, destructive = true }: Props) {
   const { t } = useI18n();
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -49,7 +51,7 @@ export function ConfirmButton({ trigger, children, title, description, confirmLa
           <Button variant="outline" onClick={() => setOpen(false)} disabled={pending}>
             {t.cancel}
           </Button>
-          <Button variant="destructive" onClick={() => void confirm()} disabled={pending}>
+          <Button variant={destructive ? "destructive" : "default"} onClick={() => void confirm()} disabled={pending}>
             {confirmLabel}
           </Button>
         </DialogFooter>

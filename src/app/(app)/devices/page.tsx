@@ -1,6 +1,7 @@
 import { CircleCheck, CircleDashed, Fingerprint, TriangleAlert, Wifi, WifiOff } from "lucide-react";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { Message } from "@/components/message";
+import { PiStatus } from "@/components/pi-status";
 import { PageHeader } from "@/components/page";
 import type { Dictionary } from "@/i18n";
 import { shortDate } from "@/i18n/format";
@@ -10,7 +11,7 @@ import { db } from "@/server/db";
 import { requirePage } from "@/server/session";
 import { isClockOff, isDeviceOnline } from "@/services/devices";
 import { colomboDate, colomboTime, formatDuration } from "@/services/time";
-import { CreateKeyButton, DeviceDialog, RevokeKeyButton } from "./dialogs";
+import { CreateKeyButton, DeviceDialog, RevokeKeyButton, SendAllButton } from "./dialogs";
 
 /** 200 → "3 min", 7500 → "2:05 h", larger → "12 days" */
 function offsetText(seconds: number, t: Dictionary): string {
@@ -92,10 +93,12 @@ export default async function DevicesPage() {
                   {hasKey ? `${t.keyActive}: ${when(device.keyCreatedAt!)}` : t.noKey}
                 </p>
                 <Clock offset={device.clockOffsetSeconds} t={t} />
+                {device.active && hasKey && <PiStatus devices={[device]} t={t} showOnline />}
                 <div className="flex flex-wrap gap-2">
                   <CreateKeyButton device={info} hasKey={hasKey} />
                   {hasKey && <RevokeKeyButton device={info} />}
                   <DeviceDialog device={info} />
+                  {device.active && <SendAllButton device={info} />}
                 </div>
               </li>
             );

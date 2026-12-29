@@ -8,11 +8,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/i18n/client";
 import { cn } from "@/lib/utils";
-import { EmployeeDialog, type EmployeeRow } from "./employee-dialog";
+import { ActiveButton, EmployeeDialog, type EmployeeRow } from "./employee-dialog";
+import { SyncStatus } from "./sync-status";
 
-type Props = { employees: EmployeeRow[]; shifts: { id: string; name: string }[]; today: string; canEdit: boolean };
+type Props = { employees: EmployeeRow[]; shifts: { id: string; name: string }[]; today: string; canEdit: boolean; canLink: boolean };
 
-export function EmployeeList({ employees, shifts, today, canEdit }: Props) {
+export function EmployeeList({ employees, shifts, today, canEdit, canLink }: Props) {
   const { t } = useI18n();
   const [search, setSearch] = useState("");
   const needle = search.trim().toLowerCase();
@@ -56,12 +57,14 @@ export function EmployeeList({ employees, shifts, today, canEdit }: Props) {
                 ) : null,
               )}
             </dl>
+            <SyncStatus employee={e} canEdit={canEdit} />
             <div className="mt-auto flex flex-wrap gap-2">
               <Link href={`/attendance/employee/${e.id}`} className={buttonVariants({ variant: "secondary", size: "sm" })}>
                 <CalendarDays aria-hidden />
                 {t.viewAttendance}
               </Link>
-              {canEdit && <EmployeeDialog employee={e} shifts={shifts} today={today} />}
+              {canEdit && <EmployeeDialog employee={e} shifts={shifts} today={today} canLink={canLink} />}
+              {canEdit && <ActiveButton employee={e} />}
             </div>
           </li>
         ))}

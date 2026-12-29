@@ -100,25 +100,29 @@ model Holiday {
 
 /// Salary data is deliberately not here: payroll will add its own tables keyed on employeeId.
 model Employee {
-  id            String                 @id @default(cuid())
-  employeeNo    String                 @unique
-  deviceUserId  String                 @unique
-  name          String
-  nic           String?                @unique
-  phone         String?
-  job           String?
-  joinDate      DateTime               @db.Date
-  active        Boolean                @default(true)
+  id             String                 @id @default(cuid())
+  employeeNo     String                 @unique
+  /// This person's number on the machine. Generated from the sequence "device_user_id_seq" and never reused.
+  deviceUserId   String                 @unique
+  /// The owner chose a user who was already on the machine. We never rename that user.
+  deviceIdLinked Boolean                @default(false)
+  name           String
+  nic            String?                @unique
+  phone          String?
+  job            String?
+  joinDate       DateTime               @db.Date
+  active         Boolean                @default(true)
   /// Last working date, set when the employee is made inactive. No attendance is expected after it.
-  inactiveSince DateTime?              @db.Date
-  shiftId       String
-  shift         Shift                  @relation(fields: [shiftId], references: [id])
-  createdAt     DateTime               @default(now())
-  updatedAt     DateTime               @updatedAt
-  days          DailyAttendance[]
-  corrections   AttendanceCorrection[]
-  targets       DailyTarget[]
-  deviceLinks   DeviceUserLink[]
+  inactiveSince  DateTime?              @db.Date
+  shiftId        String
+  shift          Shift                  @relation(fields: [shiftId], references: [id])
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  days           DailyAttendance[]
+  corrections    AttendanceCorrection[]
+  targets        DailyTarget[]
+  deviceLinks    DeviceUserLink[]
+  deviceJobs     DeviceJob[]
 }
 
 /// Another device user ID of the same person, for example after being enrolled again.
@@ -130,6 +134,9 @@ model DeviceUserLink {
   createdAt    DateTime @default(now())
 
   @@index([employeeId])
+  /// Our own earlier ID, kept when the owner linked another. Nobody confirmed who has it on the
+  /// machine, so a user there with another name must not be deleted.
+  automatic    Boolean  @default(false)
 }
 
 // ───────────── Attendance ─────────────
@@ -145,8 +152,77 @@ model Device {
   keyCreatedAt       DateTime?    @db.Timestamptz(3)
   /// Machine clock minus server clock, from the last heartbeat
   clockOffsetSeconds Int?
+  /// Last request of any kind from the Raspberry Pi
+  piSeenAt           DateTime?    @db.Timestamptz(3)
+  /// Whether the Pi can reach the machine, as reported by the Pi
+  machineState       MachineState @default(UNKNOWN)
   createdAt          DateTime     @default(now())
   punches            PunchEvent[]
+  jobs               DeviceJob[]
+  users              DeviceUser[]
+}
+
+enum MachineState {
+  UNKNOWN
+  ONLINE
+  OFFLINE
+  LOGIN_FAILED
+}
+
+enum DeviceJobType {
+  UPSERT_USER
+  DELETE_USER
+}
+
+enum DeviceJobStatus {
+  PENDING
+  SENDING
+  DONE
+  FAILED
+  /// A newer job for the same user made this one pointless
+  REPLACED
+}
+
+/// One change to one user on one machine. Never edited after creation: a newer change makes a
+/// new job and marks the waiting one REPLACED, so a late result cannot be mistaken for the new one.
+model DeviceJob {
+  id            String          @id @default(cuid())
+  /// Creation order
+  seq           Int             @default(autoincrement())
+  deviceId      String
+  device        Device          @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  employeeId    String
+  employee      Employee        @relation(fields: [employeeId], references: [id])
+  deviceUserId  String
+  type          DeviceJobType
+  name          String
+  status        DeviceJobStatus @default(PENDING)
+  /// Finished tries. The Pi sends the number of the try, so a repeated result is counted once.
+  attempts      Int             @default(0)
+  nextAttemptAt DateTime        @default(now()) @db.Timestamptz(3)
+  leaseUntil    DateTime?       @db.Timestamptz(3)
+  errorCode     String?
+  errorMessage  String?
+  createdAt     DateTime        @default(now()) @db.Timestamptz(3)
+  sentAt        DateTime?       @db.Timestamptz(3)
+  finishedAt    DateTime?       @db.Timestamptz(3)
+
+  @@index([deviceId, status, nextAttemptAt])
+  @@index([deviceId, deviceUserId, seq])
+  @@index([employeeId])
+}
+
+/// What we know about a user on a machine. Only whether a fingerprint exists, never the fingerprint.
+model DeviceUser {
+  deviceId     String
+  device       Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  deviceUserId String
+  /// null = not known
+  fingerprint  Boolean?
+  /// Punches before this time say nothing about the user as they are now
+  checkedAt    DateTime @db.Timestamptz(3)
+
+  @@id([deviceId, deviceUserId])
 }
 
 /// A punch time that cannot be trusted until someone checks it
@@ -157,13 +233,13 @@ enum PunchFlag {
 
 /// Raw device data. A database trigger blocks UPDATE and DELETE.
 model PunchEvent {
-  id           String   @id @default(cuid())
+  id           String       @id @default(cuid())
   deviceId     String
-  device       Device   @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  device       Device       @relation(fields: [deviceId], references: [id], onDelete: Restrict)
   eventId      String
   deviceUserId String
-  punchedAt    DateTime @db.Timestamptz(3)
-  receivedAt   DateTime @default(now()) @db.Timestamptz(3)
+  punchedAt    DateTime     @db.Timestamptz(3)
+  receivedAt   DateTime     @default(now()) @db.Timestamptz(3)
   /// Set on arrival. A flagged punch counts only after it is accepted in PunchReview.
   flag         PunchFlag?
   review       PunchReview?

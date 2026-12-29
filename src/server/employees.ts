@@ -1,35 +1,42 @@
 import type { z } from "zod";
+import { can, type Role } from "@/services/permissions";
 import { addDays, colomboDate, toDbDate } from "@/services/time";
 import { attendanceTransaction, backfillBeforeShiftChange, recalculate, recalculateSinceFirstPunch } from "./attendance";
 import { audit, type Actor } from "./audit";
 import { ApiError } from "./api-error";
 import { db, type Tx } from "./db";
+import { belongsToSomeoneElse, newDeviceUserId, queueEmployee, queueOldIdRemoval, resendEmployee } from "./device-jobs";
 import type { employeeSchema } from "./schemas";
 
 type EmployeeInput = z.output<typeof employeeSchema>;
-
-/** An ID linked to someone else cannot also be this employee's main ID. */
-async function checkDeviceUserId(tx: Tx, deviceUserId: string, employeeId?: string) {
-  const link = await tx.deviceUserLink.findUnique({ where: { deviceUserId } });
-  if (!link) return;
-  if (link.employeeId !== employeeId) throw new ApiError("duplicate", ["deviceUserId"]);
-  await tx.deviceUserLink.delete({ where: { deviceUserId } });
-}
+type EmployeeActor = Actor & { role: Role };
 
 const label = (e: { employeeNo: string; name: string }) => `${e.employeeNo} ${e.name}`;
 
-export async function createEmployee(actor: Actor, input: EmployeeInput) {
-  const { employeeNo, deviceUserId, name, nic, phone, job, active, shiftId } = input;
-  const today = colomboDate(new Date());
+/** Checks an ID the owner typed for a user who is already on the machine. */
+async function checkLink(tx: Tx, actor: EmployeeActor, deviceUserId: string, employeeId?: string) {
+  if (!can(actor.role, "devices:manage")) throw new ApiError("forbidden");
+  const owner = await tx.employee.findUnique({ where: { deviceUserId } });
+  const link = await tx.deviceUserLink.findUnique({ where: { deviceUserId } });
+  if ((owner && owner.id !== employeeId) || (link && link.employeeId !== employeeId)) {
+    throw new ApiError("duplicate", ["linkDeviceUserId"]);
+  }
+  if (link) await tx.deviceUserLink.delete({ where: { deviceUserId } });
+}
+
+export async function createEmployee(actor: EmployeeActor, input: EmployeeInput) {
+  const { employeeNo, name, nic, phone, job, shiftId, linkDeviceUserId } = input;
   return attendanceTransaction(async (tx) => {
-    await checkDeviceUserId(tx, deviceUserId);
+    if (linkDeviceUserId) await checkLink(tx, actor, linkDeviceUserId);
     const employee = await tx.employee.create({
       data: {
-        employeeNo, deviceUserId, name, nic, phone, job, active, shiftId,
+        employeeNo, name, nic, phone, job, shiftId,
+        deviceUserId: linkDeviceUserId ?? (await newDeviceUserId(tx)),
+        deviceIdLinked: Boolean(linkDeviceUserId),
         joinDate: toDbDate(input.joinDate),
-        inactiveSince: active ? null : toDbDate(today),
       },
     });
+    await queueEmployee(tx, employee);
     await audit(tx, actor, {
       action: "create",
       entity: "employee",
@@ -41,8 +48,8 @@ export async function createEmployee(actor: Actor, input: EmployeeInput) {
   });
 }
 
-export async function updateEmployee(actor: Actor, id: string, input: EmployeeInput) {
-  const { shiftFrom, joinDate, ...data } = input;
+export async function updateEmployee(actor: EmployeeActor, id: string, input: EmployeeInput) {
+  const { shiftFrom, joinDate, linkDeviceUserId, ...data } = input;
   const today = colomboDate(new Date());
   const current = await db.employee.findUnique({ where: { id } });
   if (!current) throw new ApiError("notFound");
@@ -51,18 +58,37 @@ export async function updateEmployee(actor: Actor, id: string, input: EmployeeIn
 
   return attendanceTransaction(async (tx) => {
     const before = await tx.employee.findUniqueOrThrow({ where: { id } });
-    await checkDeviceUserId(tx, input.deviceUserId, id);
-    const inactiveSince = input.active ? null : (before.inactiveSince ?? toDbDate(today));
+    if (linkDeviceUserId) await checkLink(tx, actor, linkDeviceUserId, id);
     const after = await tx.employee.update({
       where: { id },
-      data: { ...data, joinDate: toDbDate(joinDate), inactiveSince },
+      data: {
+        ...data,
+        joinDate: toDbDate(joinDate),
+        ...(linkDeviceUserId ? { deviceUserId: linkDeviceUserId, deviceIdLinked: true } : {}),
+      },
     });
+    const idChanged = before.deviceUserId !== after.deviceUserId;
+    if (idChanged) {
+      const automatic = !before.deviceIdLinked;
+      if (!automatic || !(await belongsToSomeoneElse(tx, before.deviceUserId))) {
+        // Punches made with the old number still belong to this person.
+        await tx.deviceUserLink.create({ data: { deviceUserId: before.deviceUserId, employeeId: id, automatic } });
+      }
+      if (automatic) await queueOldIdRemoval(tx, after, before.deviceUserId);
+    }
+    if (after.active) {
+      await queueEmployee(tx, after, { force: after.deviceIdLinked && !before.deviceIdLinked });
+    }
+
     await tx.dailyAttendance.deleteMany({ where: { employeeId: id, date: { lt: toDbDate(joinDate) } } });
     if (shiftChanged) {
       await recalculate(tx, { from: shiftFrom ?? today, to: today, employeeIds: [id], useCurrentShift: true });
     }
-    if (before.deviceUserId !== after.deviceUserId) await recalculateSinceFirstPunch(tx, id, after.deviceUserId);
-    // Open days may have changed because of a new device user ID, join date or active state.
+    if (idChanged) {
+      await recalculateSinceFirstPunch(tx, id, before.deviceUserId);
+      await recalculateSinceFirstPunch(tx, id, after.deviceUserId);
+    }
+    // Open days may have changed because of a new device user ID or join date.
     await recalculate(tx, { from: addDays(today, -1), to: today, employeeIds: [id] });
     await audit(tx, actor, {
       action: "update",
@@ -72,5 +98,35 @@ export async function updateEmployee(actor: Actor, id: string, input: EmployeeIn
       before,
       after: shiftChanged ? { ...after, shiftFrom: shiftFrom ?? today } : after,
     });
+  });
+}
+
+/** Turns an employee off (removed from the machine, history kept) or on again. */
+export async function setEmployeeActive(actor: Actor, id: string, active: boolean) {
+  const today = colomboDate(new Date());
+  return attendanceTransaction(async (tx) => {
+    const before = await tx.employee.findUniqueOrThrow({ where: { id } });
+    if (before.active === active) return;
+    const after = await tx.employee.update({
+      where: { id },
+      data: { active, inactiveSince: active ? null : toDbDate(today) },
+    });
+    await queueEmployee(tx, after);
+    await recalculate(tx, { from: addDays(today, -1), to: today, employeeIds: [id] });
+    await audit(tx, actor, {
+      action: "update",
+      entity: "employee",
+      entityId: id,
+      label: label(after),
+      before: { active: before.active },
+      after: { active },
+    });
+  });
+}
+
+export function resend(actor: Actor, id: string) {
+  return db.$transaction(async (tx) => {
+    const employee = await resendEmployee(tx, id);
+    await audit(tx, actor, { action: "resend", entity: "employee", entityId: id, label: label(employee) });
   });
 }

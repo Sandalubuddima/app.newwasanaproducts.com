@@ -1,0 +1,25 @@
+[Unit]
+Description=Wasana attendance agent
+Wants=network-online.target
+After=network-online.target
+# Never give up restarting
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -B /opt/wasana-agent/agent.py
+EnvironmentFile=/etc/wasana-agent.env
+Restart=always
+RestartSec=10
+
+# Its own user, with one folder it can write to: /var/lib/wasana-agent
+DynamicUser=yes
+StateDirectory=wasana-agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

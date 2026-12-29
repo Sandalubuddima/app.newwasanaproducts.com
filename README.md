@@ -69,5 +69,5 @@ Rules are in `src/services/permissions.ts` and checked on the server for every p
 
 ## Next steps
 
-- **Raspberry Pi program:** reads the Hikvision machine and calls the API in [docs/DEVICE_API.md](docs/DEVICE_API.md).
+- **Raspberry Pi program:** [pi-agent/](pi-agent/README.md) sends punches here and adds, renames or removes employees on the Hikvision machine, using the API in [docs/DEVICE_API.md](docs/DEVICE_API.md). Its tests: `cd pi-agent && python3 -m unittest`.
 - **Payroll:** read `DailyAttendance` (whole minutes per employee and day) and add salary tables keyed on `employeeId`.

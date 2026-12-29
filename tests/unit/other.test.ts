@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { toCsv } from "@/services/csv";
 import { assertDemoAllowed } from "@/services/demo-guard";
 import { flagPunchTime, isClockOff, isDeviceOnline } from "@/services/devices";
+import { jobState, retryAt } from "@/services/device-jobs";
 import { createRateLimiter } from "@/server/rate-limit";
 import { can } from "@/services/permissions";
 import { overallProgress, targetProgress } from "@/services/targets";
@@ -100,5 +101,23 @@ describe("translations", () => {
       expect(en[key as keyof typeof en], key).toBeTruthy();
     }
     expect(Object.keys(si).sort()).toEqual(Object.keys(en).sort());
+  });
+});
+
+describe("device jobs", () => {
+  const now = new Date("2026-12-29T10:00:00Z");
+  it("retries later each time and gives up after 5 or when a person is needed", () => {
+    const minutes = [1, 2, 3, 4, 5].map((n) => {
+      const next = retryAt(n, "machine_offline", now);
+      return next && (next.getTime() - now.getTime()) / 60_000;
+    });
+    expect(minutes).toEqual([0.5, 2, 10, 30, null]);
+    expect(retryAt(1, "conflict", now)).toBeNull();
+  });
+  it("shows a job whose lease has ended as waiting", () => {
+    const job = { type: "UPSERT_USER", status: "SENDING", leaseUntil: new Date("2026-12-29T10:01:00Z") } as const;
+    expect(jobState(job, now)).toBe("SENDING");
+    expect(jobState(job, new Date("2026-12-29T10:02:00Z"))).toBe("WAITING");
+    expect(jobState({ ...job, type: "DELETE_USER", status: "DONE" }, now)).toBe("REMOVED");
   });
 });
