@@ -75,10 +75,15 @@ class Machine:
 
     # --- HTTP ---------------------------------------------------------------
 
+    def _forget_login(self) -> None:
+        self.challenge = None
+        self.nonce_count = 0
+
     def _login_header(self, method: str, path: str) -> str:
         c = self.challenge or {}
         name = c.get("algorithm", "MD5").upper()
         if name not in ("MD5", "SHA-256") or ("qop" in c and "auth" not in re.split(r"[,\s]+", c["qop"])):
+            self._forget_login()
             raise MachineError("machine_error", "The machine uses an unknown login method")
 
         def digest(text: str) -> str:
@@ -119,18 +124,24 @@ class Machine:
         if time.monotonic() < self.login_blocked_until:
             raise MachineError("login_failed")
         data = json.dumps(body, ensure_ascii=False).encode() if isinstance(body, dict) else body
-        status, reply, challenge = self._send(method, path, data)
+        had_login = self.challenge is not None
+        status, reply, offer = self._send(method, path, data)
+        # 401 means the request was not carried out, so sending it again is safe, also for add and delete.
+        if status == 401 and had_login and not _is_digest(offer):
+            # This machine refuses an expired login without offering a new one. Ask again without a login.
+            self._forget_login()
+            status, reply, offer = self._send(method, path, data)
         if status == 401:
-            # No login sent yet, or the machine's challenge has expired. Answer the new one once, never more.
-            if not challenge.lower().startswith("digest "):
+            self._forget_login()
+            if not _is_digest(offer):
                 raise MachineError("machine_error", "The machine does not offer digest login")
-            self.challenge = parse_keqv_list(parse_http_list(challenge[7:]))
-            self.nonce_count = 0
+            # Answer a new challenge once, never more: wrong logins lock the machine.
+            self.challenge = parse_keqv_list(parse_http_list(offer[7:]))
             status, reply, _ = self._send(method, path, data)
-        if status == 401:
-            self.challenge = None
-            self.login_blocked_until = time.monotonic() + LOGIN_PAUSE
-            raise MachineError("login_failed")
+            if status == 401:
+                self._forget_login()
+                self.login_blocked_until = time.monotonic() + LOGIN_PAUSE
+                raise MachineError("login_failed")
         if len(reply) > MAX_REPLY:
             raise MachineError("machine_error", "The reply was too large")
         return status, reply
@@ -298,6 +309,10 @@ def fingerprint_count(user: dict) -> int | None:
     """How many fingerprints the machine says there are. None when it does not say."""
     count = user.get("numOfFP")
     return count if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 100 else None
+
+
+def _is_digest(offer: str) -> bool:
+    return offer.lower().startswith("digest ")
 
 
 def _page(data: object, key: str) -> tuple[list[dict], bool]:

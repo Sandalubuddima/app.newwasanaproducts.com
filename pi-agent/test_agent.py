@@ -222,10 +222,54 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.fake.wrong_logins, 1)
         self.assertEqual(self.cloud.asked[-1], "login_failed")
 
-    def test_expired_login_challenge(self):
-        self.run_jobs(job())
-        self.fake.nonce = "n2"
-        self.assertEqual(self.run_jobs(job("Other", id="j2", ours=True))["status"], "success")
+    def test_expired_login(self):
+        """For reading, adding and deleting, with and without a new challenge in the 401."""
+        machine = self.agent.machine
+        machine.check_supported()
+        for silent, sent in ((True, [True, False, True]), (False, [True, True])):
+            steps = {
+                "read": machine.clock,
+                "add": lambda: machine.add_user("1001", "Nimal"),
+                "delete": lambda: machine.delete_user("1001"),
+            }
+            for name, step in steps.items():
+                with self.subTest(name, silent=silent):
+                    self.fake.silent_expiry = silent
+                    self.fake.nonce += "x"
+                    self.fake.logins, self.fake.requests = [], []
+                    step()
+                    self.assertEqual(self.fake.logins, sent)
+                    self.assertEqual(len(self.fake.requests), 1)  # carried out once
+                    self.assertEqual("1001" in self.fake.users, name == "add")
+                    self.fake.logins = []
+                    machine.clock()
+                    self.assertEqual(self.fake.logins, [True])  # the new login is used again
+        self.assertEqual(self.fake.wrong_logins, 0)
+
+    def test_login_recovers_without_a_restart(self):
+        machine = self.agent.machine
+        machine.clock()
+        self.fake.nonce, self.fake.offer_login = "n2", False
+        for _ in range(2):
+            with self.assertRaises(MachineError) as caught:
+                machine.clock()
+            self.assertEqual(caught.exception.code, "machine_error")
+        self.fake.offer_login = True
+        machine.clock()
+        # An unknown login method is not remembered either.
+        machine.challenge = {"algorithm": "OTHER", "nonce": "x"}
+        with self.assertRaises(MachineError):
+            machine.clock()
+        machine.clock()
+
+    def test_password_changed_while_running(self):
+        self.agent.machine.clock()
+        self.fake.password, self.fake.nonce = "new", "n2"
+        for _ in range(3):
+            with self.assertRaises(MachineError) as caught:
+                self.agent.machine.clock()
+            self.assertEqual(caught.exception.code, "login_failed")
+        self.assertEqual(self.fake.wrong_logins, 1)
 
     def test_stops_before_the_lease_ends(self):
         original = self.cloud.jobs

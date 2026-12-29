@@ -25,6 +25,7 @@ class FakeMachine:
         self.requests: list[tuple[str, str]] = []
         self.bodies: list[dict] = []
         self.wrong_logins = 0
+        self.logins: list[bool] = []  # every request: did it carry a login?
         self.active = self.most_active = 0
         # Switches for the ways a real machine can misbehave
         self.functions = "post,delete,put,get,setUp"
@@ -35,6 +36,8 @@ class FakeMachine:
         self.cut_names_at: int | None = None
         self.name_limit = 128
         self.nonce = "n1"
+        self.silent_expiry = True  # like the real one: an expired login gets a 401 without a new challenge
+        self.offer_login = True
         self.clock_off = timedelta(0)
         self.zone = ZONE
         self.time_mode = "manual"
@@ -48,9 +51,13 @@ class FakeMachine:
                 fake.most_active = max(fake.most_active, fake.active)
                 try:
                     body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                    if not fake.login_ok(self.command, self.path, self.headers.get("Authorization")):
+                    login = self.headers.get("Authorization")
+                    fake.logins.append(login is not None)
+                    if not fake.login_ok(self.command, self.path, login):
                         self.send_response(401)
-                        self.send_header("WWW-Authenticate", f'Digest qop="auth", realm="DS-TEST", nonce="{fake.nonce}", stale="FALSE"')
+                        expired = login is not None and f'nonce="{fake.nonce}"' not in login
+                        if fake.offer_login and not (expired and fake.silent_expiry):
+                            self.send_header("WWW-Authenticate", f'Digest qop="auth", realm="DS-TEST", nonce="{fake.nonce}", stale="FALSE"')
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
