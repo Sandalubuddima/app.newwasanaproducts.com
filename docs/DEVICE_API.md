@@ -79,10 +79,17 @@ Send it every minute or two. A device that has been silent for 10 minutes shows 
 curl -sS "$URL/api/device/heartbeat" \
   -H "Authorization: Bearer $DEVICE_KEY" \
   -H "Content-Type: application/json" \
-  -d '{ "device_time": "2026-12-29T08:05:00+05:30" }'
+  -d '{ "device_time": "2026-12-29T08:05:00+05:30", "problems": [] }'
 ```
 
 `device_time` is the **fingerprint machine's** clock, not the Pi's. The Devices page warns when it is more than 2 minutes off.
+
+`problems` is optional and replaces the list of the last heartbeat. The Devices page shows each one:
+
+| Problem | Meaning |
+|---|---|
+| `time_zone` | The machine, or a punch on it, has an offset other than +05:30. Such punches stay on the machine and are not sent |
+| `clock_not_set` | The Pi tried to correct the machine's clock, but it is still wrong |
 
 ```json
 { "server_time": "2026-12-29T02:35:01.120Z", "last_punched_at": "2026-12-29T02:34:00.000Z" }
@@ -98,7 +105,7 @@ Saving an employee makes a job for every active machine. Ask for them every 10 s
 curl -sS "$URL/api/device/jobs?machine=online" -H "Authorization: Bearer $DEVICE_KEY"
 ```
 
-`machine` says whether the Pi can use the fingerprint machine: `online` (default), `offline` or `login_failed`. Only `online` returns jobs; otherwise they keep waiting and no try is used up.
+`machine` says whether the Pi can use the fingerprint machine: `online` (default), `offline` or `login_failed`. Only `online` returns jobs; otherwise they keep waiting and no try is used up. `check` is for testing the key: it returns no jobs and leaves the machine's status as it was.
 
 ```json
 {
@@ -159,7 +166,7 @@ The body is `{ "error": "<code>" }` and nothing from the request was stored.
 | HTTP | Code | What the Pi does |
 |---|---|---|
 | 400 | `invalid_json`, `invalid_body`, `too_many_events` | Fix the request; do not repeat it |
-| 400 | `invalid_machine` | `machine` is not one of the three values |
+| 400 | `invalid_machine` | `machine` is not one of the four values |
 | 404 | `job_not_found` | Not a job of this device. Forget it |
 | 401 | `invalid_key` | Key is wrong, replaced or revoked, or the device is turned off. Keep the punches and retry slowly |
 | 413 | `body_too_large` | Over 256 KB. Send fewer events |

@@ -152,6 +152,8 @@ model Device {
   keyCreatedAt       DateTime?    @db.Timestamptz(3)
   /// Machine clock minus server clock, from the last heartbeat
   clockOffsetSeconds Int?
+  /// What the Pi says a person has to fix: "time_zone", "clock_not_set"
+  problems           String[]     @default([])
   /// Last request of any kind from the Raspberry Pi
   piSeenAt           DateTime?    @db.Timestamptz(3)
   /// Whether the Pi can reach the machine, as reported by the Pi

@@ -244,4 +244,14 @@ describe("POST /api/device/heartbeat", () => {
     expect((await post(heartbeat.POST, { device_time: "1970-01-01T00:00:00Z" })).status).toBe(200);
     expect((await post(heartbeat.POST, { device_time: "now" })).status).toBe(400);
   });
+
+  it("keeps the problems of the last heartbeat only", async () => {
+    const device_time = new Date().toISOString();
+    const problems = async () => (await db.device.findFirstOrThrow()).problems;
+    expect((await post(heartbeat.POST, { device_time, problems: ["time_zone", "clock_not_set"] })).status).toBe(200);
+    expect(await problems()).toEqual(["time_zone", "clock_not_set"]);
+    expect((await post(heartbeat.POST, { device_time, problems: ["other"] })).status).toBe(400);
+    expect((await post(heartbeat.POST, { device_time })).status).toBe(200); // an older Pi program
+    expect(await problems()).toEqual([]);
+  });
 });

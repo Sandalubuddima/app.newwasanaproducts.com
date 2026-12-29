@@ -2,7 +2,9 @@
 
 Every 10 seconds: fetch user changes from the server and apply them to the machine.
 Every minute: send new punches and the machine's clock to the server.
+Once a day: correct the machine's clock.
 Everything runs in one thread, so the machine never gets two requests at once.
+Nothing is written to the disk: notes are kept in RAM (/run) and the log goes to journald.
 """
 
 from __future__ import annotations
@@ -12,24 +14,30 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from machine import USER_ID, Machine, MachineError, fingerprint_count, same_name
+from machine import FINGERPRINT_ACCEPTED, SRI_LANKA, USER_ID, Machine, MachineError, Punch, fingerprint_count, same_name
 
 JOBS_EVERY = 10
 PUNCHES_EVERY = 60
 FULL_READ_EVERY = 3600
 FULL_READ = timedelta(days=2)
 OVERLAP = timedelta(minutes=10)
-FIRST_READ = timedelta(days=45)
+# At the start, read this far back again, to find punches that were held or missed before.
+START_READ = timedelta(days=45)
+CLOCK_EVERY = 24 * 3600
+CLOCK_TOLERANCE = 30  # seconds
+FIRST_ID = "1001"  # The first ID the attendance system gives out
 BATCH = 200
 # Stop starting jobs this long before the server gives them to someone else.
 LEASE_MARGIN = 60
@@ -92,12 +100,21 @@ class Cloud:
     def events(self, events: list[dict]) -> dict:
         return self._call("POST", "events", {"events": events})
 
-    def heartbeat(self, device_time: datetime) -> dict:
-        return self._call("POST", "heartbeat", {"device_time": device_time.isoformat(timespec="seconds")})
+    def heartbeat(self, device_time: datetime, problems: list[str]) -> dict:
+        body = {"device_time": device_time.isoformat(timespec="seconds"), "problems": problems}
+        return self._call("POST", "heartbeat", body)
+
+    def check(self) -> None:
+        """Proves that the address and the key work. Takes no jobs and changes no machine status."""
+        self._call("GET", "jobs?machine=check")
 
 
 class State:
-    """Survives a restart: results the server has not confirmed, and names we wrote to the machine."""
+    """Survives a restart of the service: results the server has not confirmed, and names we wrote.
+
+    The folder is in RAM. After a reboot the server's own record is enough to stay safe: at worst
+    a job is done again, or an unfinished rename is reported as a conflict.
+    """
 
     def __init__(self, folder: Path):
         self.path = folder / "state.json"
@@ -118,9 +135,39 @@ class State:
         os.replace(name, self.path)
 
 
+def pi_clock_is_right() -> bool:
+    """The Pi has no battery clock, so its time means nothing until NTP has set it."""
+    try:
+        reply = subprocess.run(
+            ["timedatectl", "show", "--property=NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return reply.returncode == 0 and reply.stdout.strip() == "yes"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class Agent:
-    def __init__(self, machine: Machine, cloud: Cloud, folder: Path):
+    def __init__(
+        self,
+        machine: Machine,
+        cloud: Cloud,
+        folder: Path,
+        sync_start: datetime,
+        minors: frozenset[int] = frozenset({FINGERPRINT_ACCEPTED}),
+        clock_is_right=pi_clock_is_right,
+    ):
         self.machine, self.cloud = machine, cloud
+        self.sync_start, self.minors, self.clock_is_right = sync_start, minors, clock_is_right
+        self.next_clock_check = 0.0
+        self.clock_failed = False
+        self.wrong_zone = False
+        self.held: set[object] = set()
+        self.started = False
         self.state = State(folder)
         self.machine_state = "offline"  # until it answers
         self.next_punches = 0.0
@@ -254,33 +301,98 @@ class Agent:
 
     # --- Punches ------------------------------------------------------------
 
+    def problems(self) -> list[str]:
+        """What a person has to fix. Shown on the Devices page."""
+        found = {"time_zone": self.wrong_zone or bool(self.held), "clock_not_set": self.clock_failed}
+        return [name for name, yes in found.items() if yes]
+
+    def correct_clock(self) -> None:
+        """Once a day and at the start. Waits, without using up the day, until the Pi knows the time."""
+        if time.monotonic() < self.next_clock_check or not self.clock_is_right():
+            return
+        before = self.machine.clock()
+        if before.utcoffset() != SRI_LANKA.utcoffset(None):
+            return  # Reported as time_zone. The zone is not ours to change.
+        off = round((before - utc_now()).total_seconds())
+        if abs(off) > CLOCK_TOLERANCE:
+            try:
+                self.clock_failed = not self.machine.set_clock(utc_now, CLOCK_TOLERANCE)
+            except MachineError as error:
+                if error.code != "machine_error":
+                    raise  # No answer: check again as soon as it is back.
+                self.clock_failed = True
+            if self.clock_failed:
+                log.error("The machine's clock was %s seconds off and could not be corrected", off)
+            else:
+                log.info("The machine's clock was %s seconds off and is corrected", off)
+        else:
+            self.clock_failed = False
+        self.next_clock_check = time.monotonic() + CLOCK_EVERY
+
+    def _heartbeat(self) -> tuple[dict, list[str]]:
+        clock = self.machine.clock()
+        self.machine_state = "online"
+        self.wrong_zone = clock.utcoffset() != SRI_LANKA.utcoffset(None)
+        problems = self.problems()
+        return self.cloud.heartbeat(clock, problems), problems
+
     def do_punches(self) -> None:
         """The server knows the newest punch it has, so nothing is lost when the Pi or the network was down."""
         try:
-            clock = self.machine.clock()
-            self.machine_state = "online"
-            reply = self.cloud.heartbeat(clock)
-            now = datetime.fromisoformat(reply["server_time"].replace("Z", "+00:00")).astimezone(clock.tzinfo)
+            self.correct_clock()
+            reply, reported = self._heartbeat()
+            now = datetime.fromisoformat(reply["server_time"].replace("Z", "+00:00")).astimezone(SRI_LANKA)
             last = reply["last_punched_at"]
             if last is None:
-                start = now - FIRST_READ
+                start = self.sync_start
             else:
-                start = datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone(clock.tzinfo) - OVERLAP
+                start = datetime.fromisoformat(last.replace("Z", "+00:00")) - OVERLAP
             full_read = time.monotonic() >= self.next_full_read
             if full_read:
-                # Also finds punches made while the machine's clock was wrong.
-                start = min(start, now - FULL_READ)
+                # Also finds punches made while the machine's clock or zone was wrong.
+                start = min(start, now - (FULL_READ if self.started else START_READ))
                 self.sent.clear()
-            end = max(now, clock) + timedelta(minutes=5)
+            # A day early, because an event with a wrong offset can seem older than it is. See _sort.
+            start = max(start, self.sync_start - timedelta(days=1)).astimezone(SRI_LANKA)
+            end = now + timedelta(minutes=5)
             while start < end:
                 stop = min(start + timedelta(days=1), end)
-                self._send_punches(self.machine.punches(start, stop))
+                self._send_punches(self._sort(self.machine.punches(start, stop, self.minors)))
                 start = stop
             if full_read:
+                self.started = True
                 self.next_full_read = time.monotonic() + FULL_READ_EVERY
+            if self.problems() != reported:
+                self._heartbeat()
         except MachineError as error:
             self._note(error)
             log.warning("Reading the machine failed: %s", error)
+
+    def _sort(self, punches: list[Punch]) -> list[dict]:
+        """Leaves out tests from before SYNC_START and holds back events with another time zone."""
+        ready = []
+        for punch in punches:
+            wall_time = punch.at.replace(tzinfo=SRI_LANKA)
+            key = punch.serial if punch.serial is not None else (punch.user_id, wall_time)
+            if punch.at.utcoffset() != SRI_LANKA.utcoffset(None):
+                # Either the clock or the offset is wrong, and we cannot know which. Hold it if
+                # it could be a real punch under either reading.
+                stated = punch.at if punch.at.tzinfo else wall_time
+                if max(stated, wall_time) >= self.sync_start and key not in self.held:
+                    self.held.add(key)
+                    log.error("Event %s is held: its offset is not +05:30", punch.serial)
+                continue
+            self.held.discard(key)
+            if punch.at < self.sync_start:
+                continue
+            number = f"u{punch.user_id}" if punch.serial is None else punch.serial
+            ready.append({
+                "event_id": f"{number}-{int(punch.at.timestamp())}",
+                "device_user_id": punch.user_id,
+                "punched_at": punch.at.isoformat(timespec="seconds"),
+                "method": "fingerprint" if punch.minor == FINGERPRINT_ACCEPTED else "other",
+            })
+        return ready
 
     def _send_punches(self, punches: list[dict]) -> None:
         new = [p for p in punches if p["event_id"] not in self.sent]
@@ -319,30 +431,62 @@ class Agent:
             stop.wait(max(1.0, JOBS_EVERY - (time.monotonic() - started)))
 
 
-def check(machine: Machine, cloud: Cloud) -> int:
-    """Reads only. Shows whether the machine and the server can be used."""
+def check(machine: Machine, cloud: Cloud, sync_start: datetime) -> int:
+    """Reads only. Shows whether the machine and the server can be used, without any names."""
     ok = True
-    try:
-        print(f"Machine clock: {machine.clock().isoformat()}")
-        limits = machine.check_supported()
-        print(f"Adding, changing and deleting users: supported (longest name: {limits['name'] or 'not stated'})")
-    except MachineError as error:
-        ok = False
-        print(f"Machine: {error}")
-    try:
-        # "offline" asks for no jobs, so nothing is taken from the running service.
-        cloud.jobs("offline")
-        print("Server: connected")
-    except CloudError as error:
-        ok = False
-        print(f"Server: {error}")
+
+    def show(label: str, read: Callable[[], str]) -> None:
+        nonlocal ok
+        try:
+            print(f"{label}: {read()}")
+        except (MachineError, CloudError) as error:
+            ok = False
+            print(f"{label}: PROBLEM, {error}")
+
+    def clock() -> str:
+        value = machine.clock()
+        text = value.strftime("%Y-%m-%d %H:%M:%S, offset %:z")
+        zone = "" if value.utcoffset() == SRI_LANKA.utcoffset(None) else " (WRONG, must be +05:30)"
+        return f"{text}{zone}, {(value - utc_now()).total_seconds():+.0f} seconds from the Pi"
+
+    def users() -> str:
+        limit = machine.check_supported()["name"]
+        return f"supported (longest name: {limit or 'not stated'})"
+
+    show("Machine clock", clock)
+    print(f"Pi clock set by NTP: {'yes' if pi_clock_is_right() else 'NO, the machine clock will not be corrected'}")
+    show("Add, change and delete users", users)
+    show("Users on the machine", lambda: str(machine.count_users()))
+    show(f"ID {FIRST_ID}", lambda: "already used" if machine.find_user(FIRST_ID) else "free")
+    show("Server", lambda: cloud.check() or "connected")
+    print(f"Punches are sent from: {sync_start.isoformat()}")
     return 0 if ok else 1
+
+
+def read_sync_start(text: str) -> datetime:
+    try:
+        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        value = None
+    if value is None or value.tzinfo is None:
+        raise ValueError("SYNC_START must be a date and time with an offset, such as 2027-01-01T00:00:00+05:30")
+    return value
+
+
+def read_minors(text: str) -> frozenset[int]:
+    try:
+        return frozenset(int(part) for part in text.split(","))
+    except ValueError:
+        raise ValueError("ACCEPT_MINORS must be numbers with commas, such as 38") from None
 
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        env = {name: os.environ[name] for name in ("SERVER_URL", "DEVICE_KEY", "MACHINE_URL", "MACHINE_USER", "MACHINE_PASSWORD")}
+        names = ("SERVER_URL", "DEVICE_KEY", "MACHINE_URL", "MACHINE_USER", "MACHINE_PASSWORD", "SYNC_START")
+        env = {name: os.environ[name] for name in names}
+        sync_start = read_sync_start(env["SYNC_START"])
+        minors = read_minors(os.environ.get("ACCEPT_MINORS", str(FINGERPRINT_ACCEPTED)))
         machine = Machine(env["MACHINE_URL"], env["MACHINE_USER"], env["MACHINE_PASSWORD"])
         cloud = Cloud(env["SERVER_URL"], env["DEVICE_KEY"])
     except KeyError as error:
@@ -352,9 +496,13 @@ def main() -> int:
         log.error("%s", error)
         return 2
     if "--check" in sys.argv[1:]:
-        return check(machine, cloud)
+        return check(machine, cloud, sync_start)
 
-    folder = Path(os.environ.get("STATE_DIRECTORY", "."))
+    # systemd makes this folder in RAM and names it here.
+    if not os.environ.get("RUNTIME_DIRECTORY"):
+        log.error("Missing setting: RUNTIME_DIRECTORY. Start the agent with systemctl")
+        return 2
+    folder = Path(os.environ["RUNTIME_DIRECTORY"])
     lock = open(folder / "lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -366,7 +514,7 @@ def main() -> int:
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stop.set())
     log.info("Started")
-    Agent(machine, cloud, folder).run(stop)
+    Agent(machine, cloud, folder, sync_start, minors).run(stop)
     log.info("Stopped")
     return 0
 

@@ -35,6 +35,11 @@ class FakeMachine:
         self.cut_names_at: int | None = None
         self.name_limit = 128
         self.nonce = "n1"
+        self.clock_off = timedelta(0)
+        self.zone = ZONE
+        self.time_mode = "manual"
+        self.clock_jumps = 0  # how many clock changes go wrong by 2.5 hours
+        self.time_bodies: list[str] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -50,8 +55,8 @@ class FakeMachine:
                         self.end_headers()
                         return
                     fake.requests.append((self.command, self.path))
-                    data = json.loads(body) if body else None
-                    if data:
+                    data = body.decode() if body.startswith(b"<") else json.loads(body) if body else None
+                    if isinstance(data, dict):
                         fake.bodies.append(data)
                     status, reply = fake.answer(self.command, self.path, data)
                     content = reply.encode() if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False).encode()
@@ -89,18 +94,29 @@ class FakeMachine:
         self.wrong_logins += 1
         return False
 
-    def add_punch(self, user_id: str, at: datetime, minor: int = 0x26):
+    def add_punch(self, user_id: str, at: datetime, minor: int = 38, zone: timezone = ZONE):
         self.events.append({
-            "major": 5, "minor": minor, "time": at.astimezone(ZONE).isoformat(timespec="seconds"),
+            "major": 5, "minor": minor, "time": at.astimezone(zone).isoformat(timespec="seconds"),
             "employeeNoString": user_id, "serialNo": len(self.events) + 1, "name": "Must not be sent",
         })
 
-    def answer(self, method: str, path: str, body: dict | None):
+    def answer(self, method: str, path: str, body):
         path = path.replace("?format=json", "")
         route = (method, path.removeprefix("/ISAPI/"))
         if route == ("GET", "System/time"):
-            now = datetime.now(ZONE).isoformat(timespec="seconds")
-            return 200, f'<?xml version="1.0"?><Time xmlns="http://www.isapi.org/ver20/XMLSchema"><localTime>{now}</localTime></Time>'
+            now = (datetime.now(self.zone) + self.clock_off).isoformat(timespec="seconds")
+            east = int(self.zone.utcoffset(None).total_seconds()) // 60
+            zone = f"CST-{east // 60}:{east % 60:02}:00"
+            return 200, f'<?xml version="1.0"?><Time xmlns="http://www.isapi.org/ver20/XMLSchema"><timeMode>{self.time_mode}</timeMode><localTime>{now}</localTime><timeZone>{zone}</timeZone></Time>'
+        if route == ("PUT", "System/time"):
+            self.time_bodies.append(body)
+            if not self.ignore_writes:
+                sent = datetime.fromisoformat(re.search("<localTime>(.*)</localTime>", body)[1])
+                self.clock_off = sent - datetime.now(timezone.utc)
+            if self.clock_jumps:
+                self.clock_jumps -= 1
+                self.clock_off += timedelta(hours=2, minutes=30)
+            return 200, '<ResponseStatus xmlns="http://www.isapi.org/ver20/XMLSchema"><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>'
         if route == ("GET", "AccessControl/capabilities"):
             return 200, '<AccessControl xmlns="http://www.isapi.org/ver20/XMLSchema"><isSupportUserInfo>true</isSupportUserInfo></AccessControl>'
         if route == ("GET", "AccessControl/UserInfo/capabilities"):
@@ -111,8 +127,8 @@ class FakeMachine:
             }}
         if route == ("POST", "AccessControl/UserInfo/Search"):
             cond = body["UserInfoSearchCond"]
-            wanted = {e["employeeNo"] for e in cond["EmployeeNoList"]}
-            found = [u for u in self.users.values() if self.ignore_filter or u["employeeNo"] in wanted]
+            wanted = {e["employeeNo"] for e in cond.get("EmployeeNoList", [])}
+            found = [u for u in self.users.values() if self.ignore_filter or not wanted or u["employeeNo"] in wanted]
             users = [u if self.show_fingerprints else {k: v for k, v in u.items() if k != "numOfFP"} for u in found]
             return 200, {"UserInfoSearch": page(users, cond, "UserInfo")}
         if route == ("POST", "AccessControl/AcsEvent"):

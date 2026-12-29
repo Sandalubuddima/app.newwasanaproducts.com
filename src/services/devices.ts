@@ -5,6 +5,9 @@ export const FUTURE_LIMIT_MS = 5 * 60_000;
 /** Older punches are flagged: usually a machine clock that was reset. */
 export const OLD_LIMIT_MS = 45 * 86_400_000;
 
+/** Problems with the machine's clock that the Pi can report. */
+export const DEVICE_PROBLEMS = ["time_zone", "clock_not_set"] as const;
+
 /** The Pi asks for jobs every 10 seconds, so a minute of silence means it is offline. */
 export const PI_ONLINE_MS = 60_000;
 

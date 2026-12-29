@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { Device } from "@/generated/prisma/client";
+import { DEVICE_PROBLEMS } from "@/services/devices";
 import type { PunchInput } from "./attendance";
 import { db } from "./db";
 import { createRateLimiter } from "./rate-limit";
@@ -32,7 +33,10 @@ const eventSchema = z.strictObject({
 });
 
 export const batchSchema = z.strictObject({ events: z.array(z.unknown()).min(1).max(MAX_EVENTS) });
-export const heartbeatSchema = z.strictObject({ device_time: isoTime });
+export const heartbeatSchema = z.strictObject({
+  device_time: isoTime,
+  problems: z.array(z.enum(DEVICE_PROBLEMS)).max(DEVICE_PROBLEMS.length).default([]),
+});
 
 type ParsedEvent =
   | { ok: true; eventId: string; punch: PunchInput; byFingerprint: boolean }

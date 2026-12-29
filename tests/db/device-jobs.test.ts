@@ -114,6 +114,14 @@ describe("job queue", () => {
     expect((await device("GET", undefined, undefined, key, "?machine=x")).status).toBe(400);
   });
 
+  it("takes nothing and changes nothing for the read-only check", async () => {
+    const e = await create();
+    const before = (await db.device.findUniqueOrThrow({ where: { id: place.device.id } })).machineState;
+    expect(await (await device("GET", undefined, undefined, key, "?machine=check")).json()).toMatchObject({ jobs: [] });
+    expect((await db.device.findUniqueOrThrow({ where: { id: place.device.id } })).machineState).toBe(before);
+    expect((await state(e.id))[0].state).toBe("WAITING");
+  });
+
   it("lets a device see and finish only its own jobs", async () => {
     const other = await addDevice("D2");
     await create();

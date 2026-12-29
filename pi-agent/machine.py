@@ -1,7 +1,9 @@
 """Talks to the Hikvision machine over ISAPI (HTTP with digest login), one request at a time.
 
-It can read the clock, users and punches, and add, change or delete ONE user at a time.
-There is deliberately no code here that reads fingerprints, clears logs or changes settings.
+It can read the clock, users and punches, add, change or delete ONE user at a time, and set the clock.
+There is deliberately no code here that reads fingerprints, clears logs or changes any other setting.
+
+Checked on the real DS-K1A8503EF, firmware V1.4.1 build 240318: the clock and access events.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import secrets
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from urllib.request import parse_http_list, parse_keqv_list
@@ -36,9 +40,16 @@ NEW_USER = {
     "RightPlan": [{"doorNo": 1, "planTemplateNo": "1"}],
 }
 
-# Successful checks (major 5). Everything else, such as a refused finger or a door event, is not a punch.
-FINGERPRINT = {0x26, 0x28, 0x2B, 0x2E, 0x36, 0x3F, 0x42, 0x45, 0x48}
-OTHER_PASS = {0x01, 0x02, 0x4B, 0x65}
+TIME = "/ISAPI/System/time"
+FINGERPRINT_ACCEPTED = 38  # The "minor" number of an event. Its "major" is 5.
+
+
+@dataclass(frozen=True)
+class Punch:
+    serial: int | None
+    user_id: str
+    at: datetime
+    minor: int
 
 
 class MachineError(Exception):
@@ -90,7 +101,7 @@ class Machine:
     def _send(self, method: str, path: str, body: bytes | None) -> tuple[int, bytes, str]:
         headers = {"Connection": "close"}
         if body is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = "application/xml" if body.startswith(b"<") else "application/json"
         if self.challenge:
             headers["Authorization"] = self._login_header(method, path)
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
@@ -104,10 +115,10 @@ class Machine:
         finally:
             connection.close()
 
-    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
+    def request(self, method: str, path: str, body: dict | bytes | None = None) -> tuple[int, bytes]:
         if time.monotonic() < self.login_blocked_until:
             raise MachineError("login_failed")
-        data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+        data = json.dumps(body, ensure_ascii=False).encode() if isinstance(body, dict) else body
         status, reply, challenge = self._send(method, path, data)
         if status == 401:
             # No login sent yet, or the machine's challenge has expired. Answer the new one once, never more.
@@ -144,12 +155,37 @@ class Machine:
 
     # --- Reading ------------------------------------------------------------
 
-    def clock(self) -> datetime:
-        status, reply = self.request("GET", "/ISAPI/System/time")
-        text = _xml(reply).get("localTime") if status == 200 else None
-        if not text:
+    def _read_time(self) -> tuple[bytes, dict[str, str]]:
+        status, reply = self.request("GET", TIME)
+        fields = _xml(reply) if status == 200 else {}
+        if not fields.get("localTime"):
             raise MachineError("machine_error", f"No clock in the reply (HTTP {status})")
-        return _time(text, SRI_LANKA)
+        return reply, fields
+
+    def clock(self) -> datetime:
+        """The machine's clock with the offset the machine itself states."""
+        return _clock(self._read_time()[1])
+
+    def set_clock(self, now: Callable[[], datetime], tolerance: float) -> bool:
+        """Corrects the time and nothing else. True only if reading it back shows the right time and zone.
+
+        Sends the machine's own reply back with a new time in it, so the zone and mode stay as they were.
+        """
+        original, before = self._read_time()
+        if before.get("timeMode") != "manual" or _clock(before).utcoffset() != SRI_LANKA.utcoffset(None):
+            return False
+        # Twice: the first change can move the clock by hours on this machine.
+        for _ in range(2):
+            text = now().astimezone(SRI_LANKA).isoformat(timespec="seconds").encode()
+            body, count = re.subn(rb"(<(?:\w+:)?localTime>)[^<]*(</)", rb"\g<1>" + text + rb"\g<2>", original)
+            if count != 1:
+                return False
+            self.request("PUT", TIME, body)  # Whatever it answers, only reading back counts.
+            _, after = self._read_time()
+            zone_kept = after.get("timeZone") == before.get("timeZone") and _clock(after).utcoffset() == SRI_LANKA.utcoffset(None)
+            if zone_kept and abs((_clock(after) - now()).total_seconds()) <= tolerance:
+                return True
+        return False
 
     def check_supported(self) -> dict:
         """Asks what the machine can do with users. Raises `not_supported` instead of guessing."""
@@ -200,8 +236,18 @@ class Machine:
                 return None
             position += len(users)
 
-    def punches(self, start: datetime, end: datetime) -> list[dict]:
-        """Successful punches as the server wants them: ID, time and whether a finger was used."""
+    def count_users(self) -> int:
+        data = self._json("POST", f"{USER_INFO}/Search", {
+            "UserInfoSearchCond": {"searchID": secrets.token_hex(8), "searchResultPosition": 0, "maxResults": 1}
+        }).get("UserInfoSearch")
+        users, _ = _page(data, "UserInfo")
+        total = data.get("totalMatches")
+        if not isinstance(total, int):
+            raise MachineError("machine_error", "The machine did not say how many users there are")
+        return max(total, len(users))
+
+    def punches(self, start: datetime, end: datetime, minors: frozenset[int]) -> list[Punch]:
+        """Events of the given kinds that name a user. Times are exactly as the machine wrote them."""
         found, position, search_id = [], 0, secrets.token_hex(8)
         while True:
             data = self._json("POST", "/ISAPI/AccessControl/AcsEvent", {
@@ -217,18 +263,11 @@ class Machine:
             }).get("AcsEvent")
             events, more = _page(data, "InfoList")
             for event in events:
-                minor, user_id = event.get("minor"), str(event.get("employeeNoString") or "")
-                if event.get("major") != 5 or minor not in FINGERPRINT | OTHER_PASS:
+                user_id, serial = str(event.get("employeeNoString") or ""), event.get("serialNo")
+                if event.get("major") != 5 or event.get("minor") not in minors or not USER_ID.fullmatch(user_id):
                     continue
-                if not USER_ID.fullmatch(user_id) or not isinstance(event.get("serialNo"), int):
-                    continue
-                at = _time(str(event.get("time")), start.tzinfo or SRI_LANKA)
-                found.append({
-                    "event_id": f"{event['serialNo']}-{int(at.timestamp())}",
-                    "device_user_id": user_id,
-                    "punched_at": at.isoformat(timespec="seconds"),
-                    "method": "fingerprint" if minor in FINGERPRINT else "other",
-                })
+                at = _time(str(event.get("time")))
+                found.append(Punch(serial if isinstance(serial, int) else None, user_id, at, event["minor"]))
             if not more:
                 return found
             position += len(events)
@@ -296,9 +335,21 @@ def _xml(reply: bytes) -> dict[str, str]:
     return {element.tag.rpartition("}")[2]: (element.text or "").strip() for element in root.iter()}
 
 
-def _time(text: str, zone) -> datetime:
+def _time(text: str) -> datetime:
+    """Keeps the stated offset. Without one the result has none: never guess."""
     try:
-        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         raise MachineError("machine_error", "Unreadable time") from None
-    return value if value.tzinfo else value.replace(tzinfo=zone)
+
+
+def _clock(fields: dict[str, str]) -> datetime:
+    value = _time(fields["localTime"])
+    if value.tzinfo:
+        return value
+    # Such as "CST-5:30:00". The sign is the other way round from +05:30.
+    zone = re.fullmatch(r"[A-Za-z]*([+-]?)(\d{1,2}):(\d{2})(?::\d{2})?", fields.get("timeZone", ""))
+    if not zone:
+        raise MachineError("machine_error", "The machine does not state its time zone")
+    offset = timedelta(hours=int(zone[2]), minutes=int(zone[3]))
+    return value.replace(tzinfo=timezone(offset if zone[1] == "-" else -offset))

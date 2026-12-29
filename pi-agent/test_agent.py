@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import logging
 import tempfile
@@ -10,10 +12,14 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent import Agent, Cloud, CloudError
-from fake_machine import ERROR, FakeMachine
-from machine import Machine, MachineError
+from unittest import mock
 
+import agent as agent_module
+from agent import Agent, Cloud, CloudError, check, read_minors, read_sync_start
+from fake_machine import ERROR, FakeMachine
+from machine import SRI_LANKA, Machine, MachineError
+
+CHINA = timezone(timedelta(hours=8))
 SINHALA = "නිමල් පෙරේරා"
 
 
@@ -27,6 +33,7 @@ class FakeCloud:
         self.asked: list[str] = []
         self.sent: list[dict] = []
         self.last_punched_at = None
+        self.problems: list[list[str]] = []
 
     def jobs(self, machine):
         self.asked.append(machine)
@@ -45,7 +52,11 @@ class FakeCloud:
         self.sent += events
         return {"accepted": len(events), "duplicate": 0, "rejected": 0, "results": []}
 
-    def heartbeat(self, device_time):
+    def check(self):
+        pass
+
+    def heartbeat(self, device_time, problems):
+        self.problems.append(problems)
         return {"server_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "last_punched_at": self.last_punched_at}
 
 
@@ -62,10 +73,13 @@ class AgentTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.cloud = FakeCloud()
+        self.sync_start = datetime.now(timezone.utc) - timedelta(days=30)
+        self.ntp = True
         self.agent = self.new_agent()
 
     def new_agent(self, password="secret-pass"):
-        return Agent(Machine(self.fake.url, "admin", password, timeout=2), self.cloud, self.folder)
+        machine = Machine(self.fake.url, "admin", password, timeout=2)
+        return Agent(machine, self.cloud, self.folder, self.sync_start, clock_is_right=lambda: self.ntp)
 
     def run_jobs(self, *jobs):
         self.cloud.queue += jobs
@@ -228,24 +242,156 @@ class AgentTest(unittest.TestCase):
     def test_sends_only_real_punches_without_names(self):
         now = datetime.now(timezone.utc)
         self.fake.add_punch("1001", now - timedelta(days=3))
-        self.fake.add_punch("1001", now, minor=0x27)  # refused finger
+        self.fake.add_punch("1001", now, minor=39)  # refused finger
+        self.fake.add_punch("", now, minor=49)
+        self.fake.add_punch("1002", now, minor=1)  # card
         self.fake.add_punch("", now)
-        self.fake.add_punch("1002", now, minor=0x01)
         for _ in range(35):
             self.fake.add_punch("1003", now)
         self.agent.do_punches()
-        self.assertEqual(len(self.cloud.sent), 37)
+        self.assertEqual(len(self.cloud.sent), 36)
         self.assertEqual(set(self.cloud.sent[0]), {"event_id", "device_user_id", "punched_at", "method"})
-        self.assertEqual([p["method"] for p in self.cloud.sent[:3]], ["fingerprint", "other", "fingerprint"])
+        self.assertEqual({p["method"] for p in self.cloud.sent}, {"fingerprint"})
         self.cloud.last_punched_at = now.isoformat()
         self.agent.do_punches()
-        self.assertEqual(len(self.cloud.sent), 37)  # nothing twice
+        self.assertEqual(len(self.cloud.sent), 36)  # nothing twice
+
+    def test_other_kinds_only_when_asked(self):
+        self.fake.add_punch("1002", datetime.now(timezone.utc), minor=1)
+        self.agent.minors = read_minors("38, 1")
+        self.agent.do_punches()
+        self.assertEqual([p["method"] for p in self.cloud.sent], ["other"])
+
+    def test_nothing_before_sync_start(self):
+        for days in (-2, -1, 1, 2):
+            self.fake.add_punch("1001", self.sync_start + timedelta(days=days, minutes=1))
+        self.fake.add_punch("1001", self.sync_start - timedelta(days=3), zone=CHINA)
+        for last in (None, (self.sync_start - timedelta(days=9)).isoformat()):
+            self.cloud.last_punched_at, self.cloud.sent = last, []
+            self.agent = self.new_agent()
+            self.agent.do_punches()
+            self.assertEqual(len(self.cloud.sent), 2)
+        self.assertTrue(all(datetime.fromisoformat(p["punched_at"]) >= self.sync_start for p in self.cloud.sent))
+        self.assertEqual(self.cloud.problems[-1], [])  # old tests are no problem
+
+    def test_other_time_zone_is_held_and_reported(self):
+        now = datetime.now(timezone.utc)
+        self.fake.add_punch("1001", now - timedelta(hours=5), zone=CHINA)
+        self.fake.add_punch("1002", now - timedelta(hours=4))
+        self.agent.do_punches()
+        self.assertEqual([p["device_user_id"] for p in self.cloud.sent], ["1002"])
+        self.assertEqual(self.cloud.problems, [[], ["time_zone"]])  # reported at once
+        # Still known after a restart, although newer punches have reached the server.
+        self.fake.events[0]["time"] = (now - timedelta(days=9)).astimezone(CHINA).isoformat()
+        self.cloud.last_punched_at = now.isoformat()
+        self.agent = self.new_agent()
+        self.agent.do_punches()
+        self.assertEqual(self.cloud.problems[-1], ["time_zone"])
+
+    def test_held_when_only_one_reading_is_after_sync_start(self):
+        self.fake.add_punch("1001", self.sync_start - timedelta(hours=1), zone=CHINA)
+        self.agent.do_punches()
+        self.assertEqual((self.cloud.sent, self.cloud.problems[-1]), ([], ["time_zone"]))
+
+    def test_event_without_a_serial_number(self):
+        self.fake.add_punch("1001", datetime.now(timezone.utc))
+        del self.fake.events[0]["serialNo"]
+        self.agent.do_punches()
+        self.assertRegex(self.cloud.sent[0]["event_id"], r"^u1001-\d+$")
+
+    # Clock
+
+    def test_small_clock_error_is_left_alone(self):
+        self.fake.clock_off = timedelta(seconds=20)
+        self.agent.do_punches()
+        self.assertEqual(self.fake.time_bodies, [])
+
+    def test_corrects_the_clock_once_a_day_and_keeps_the_zone(self):
+        self.fake.clock_off = timedelta(minutes=-4)
+        self.agent.do_punches()
+        self.assertLess(abs(self.fake.clock_off), timedelta(seconds=3))
+        self.assertIn("<timeMode>manual</timeMode>", self.fake.time_bodies[0])
+        self.assertIn("+05:30</localTime><timeZone>CST-5:30:00</timeZone>", self.fake.time_bodies[0])
+        self.fake.clock_off = timedelta(minutes=-4)
+        self.agent.do_punches()
+        self.assertEqual(len(self.fake.time_bodies), 1)
+        self.agent.next_clock_check = 0
+        self.agent.do_punches()
+        self.assertEqual(len(self.fake.time_bodies), 2)
+        self.assertEqual(self.cloud.problems[-1], [])
+
+    def test_waits_until_the_pi_knows_the_time(self):
+        self.ntp = False
+        self.fake.clock_off = timedelta(hours=1)
+        self.agent.do_punches()
+        self.assertEqual(self.fake.time_bodies, [])
+        self.ntp = True
+        self.agent.do_punches()
+        self.assertEqual(len(self.fake.time_bodies), 1)
+
+    def test_clock_that_jumps_is_verified(self):
+        self.fake.clock_off, self.fake.clock_jumps = timedelta(minutes=5), 1
+        self.agent.do_punches()
+        self.assertLess(abs(self.fake.clock_off), timedelta(seconds=3))
+        self.assertEqual(self.cloud.problems[-1], [])
+
+    def test_clock_still_wrong_is_reported(self):
+        for setting, value in (("clock_jumps", 9), ("ignore_writes", True), ("time_mode", "NTP")):
+            with self.subTest(setting):
+                self.fake.clock_jumps, self.fake.ignore_writes, self.fake.time_mode = 0, False, "manual"
+                self.fake.clock_off = timedelta(minutes=5)
+                setattr(self.fake, setting, value)
+                self.agent = self.new_agent()
+                self.agent.do_punches()
+                self.assertEqual(self.cloud.problems[-1], ["clock_not_set"])
+
+    def test_wrong_zone_is_reported_and_never_changed(self):
+        self.fake.zone, self.fake.clock_off = CHINA, timedelta(hours=-2.5)
+        self.agent.do_punches()
+        self.assertEqual(self.fake.time_bodies, [])
+        self.assertEqual(self.cloud.problems[-1], ["time_zone"])
+
+    # Check and settings
+
+    def test_check_reads_only_and_shows_no_names(self):
+        self.user("Secret Name")
+        self.user("Other Name", "7")
+        self.fake.clock_off = timedelta(hours=1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check(self.agent.machine, self.cloud, self.sync_start), 0)
+        text = out.getvalue()
+        for part in ("offset +05:30", "Users on the machine: 2", "ID 1001: already used", "Server: connected"):
+            self.assertIn(part, text)
+        self.assertRegex(text, r"\+(3599|3600) seconds")  # the machine shows whole seconds
+        self.assertNotIn("Name", text)
+        self.assertLessEqual({(m, p.split("?")[0].split("/")[-1]) for m, p in self.fake.requests},
+                             {("GET", "time"), ("GET", "capabilities"), ("POST", "Search")})
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_settings(self):
+        for bad in ("", "2027-01-01", "2027-01-01T00:00:00", "tomorrow"):
+            with self.assertRaises(ValueError):
+                read_sync_start(bad)
+        self.assertEqual(read_sync_start("2027-01-01T00:00:00+05:30"), datetime(2027, 1, 1, tzinfo=SRI_LANKA))
+        with self.assertRaises(ValueError):
+            read_minors("38,x")
+
+    def test_pi_clock_needs_a_clear_yes(self):
+        for answer, code, expected in (("yes\n", 0, True), ("no\n", 0, False), ("", 1, False)):
+            with mock.patch.object(agent_module.subprocess, "run", return_value=mock.Mock(stdout=answer, returncode=code)):
+                self.assertEqual(agent_module.pi_clock_is_right(), expected)
+        with mock.patch.object(agent_module.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertFalse(agent_module.pi_clock_is_right())
 
     # Safety
 
     def test_one_request_at_a_time_and_only_allowed_addresses(self):
+        self.fake.clock_off = timedelta(minutes=5)
         self.run_jobs(job(), job(id="j2", user_id="1002"), job(type="delete_user", id="j3"))
         self.agent.do_punches()
+        changed = {p.split("/ISAPI/")[1].split("?")[0] for m, p in self.fake.requests if m == "PUT"}
+        self.assertEqual(changed, {"System/time", "AccessControl/UserInfo/Delete"})
         self.assertEqual(self.fake.most_active, 1)
         allowed = {"time", "capabilities", "Search", "Record", "Modify", "Delete", "AcsEvent"}
         self.assertLessEqual({p.split("/")[-1].split("?")[0] for _, p in self.fake.requests}, allowed)

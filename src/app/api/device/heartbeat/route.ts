@@ -12,7 +12,11 @@ export const POST = deviceRoute(async (device, body) => {
   const offset = Math.round((parsed.data.device_time.getTime() - now.getTime()) / 1000);
   await db.device.update({
     where: { id: device.id },
-    data: { lastSeenAt: now, clockOffsetSeconds: Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, offset)) },
+    data: {
+      lastSeenAt: now,
+      clockOffsetSeconds: Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, offset)),
+      problems: parsed.data.problems,
+    },
   });
   // Future times are left out: the Pi resumes from here, and would skip real punches until then.
   const last = await db.punchEvent.aggregate({

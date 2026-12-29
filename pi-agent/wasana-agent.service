@@ -1,7 +1,7 @@
 [Unit]
 Description=Wasana attendance agent
 Wants=network-online.target
-After=network-online.target
+After=network-online.target time-sync.target
 # Never give up restarting
 StartLimitIntervalSec=0
 
@@ -11,14 +11,15 @@ EnvironmentFile=/etc/wasana-agent.env
 Restart=always
 RestartSec=10
 
-# Its own user, with one folder it can write to: /var/lib/wasana-agent
-DynamicUser=yes
-StateDirectory=wasana-agent
-StateDirectoryMode=0700
+# Its own user. It can write only to /run/wasana-agent, which is in RAM, so a read-only disk is fine.
+# The folder survives a restart of the service, but not a reboot.
+User=wasana-agent
+RuntimeDirectory=wasana-agent
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-PrivateTmp=yes
 PrivateDevices=yes
 
 [Install]

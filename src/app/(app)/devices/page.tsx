@@ -9,7 +9,7 @@ import { getI18n } from "@/i18n/server";
 import { cn } from "@/lib/utils";
 import { db } from "@/server/db";
 import { requirePage } from "@/server/session";
-import { isClockOff, isDeviceOnline } from "@/services/devices";
+import { DEVICE_PROBLEMS, isClockOff, isDeviceOnline } from "@/services/devices";
 import { colomboDate, colomboTime, formatDuration } from "@/services/time";
 import { CreateKeyButton, DeviceDialog, RevokeKeyButton, SendAllButton } from "./dialogs";
 
@@ -21,18 +21,22 @@ function offsetText(seconds: number, t: Dictionary): string {
   return `${Math.floor(minutes / 1440)} ${t.days}`;
 }
 
+function Warning({ title, children }: { title: string; children: string }) {
+  return (
+    <div role="alert" className="flex gap-3 rounded-lg bg-accent px-3 py-2.5 text-accent-foreground">
+      <TriangleAlert aria-hidden className="mt-0.5 size-5 shrink-0" />
+      <div>
+        <p className="font-semibold">{title}</p>
+        <p className="text-sm">{children}</p>
+      </div>
+    </div>
+  );
+}
+
 function Clock({ offset, t }: { offset: number | null; t: Dictionary }) {
   if (offset !== null && isClockOff(offset)) {
     return (
-      <div role="alert" className="flex gap-3 rounded-lg bg-accent px-3 py-2.5 text-accent-foreground">
-        <TriangleAlert aria-hidden className="mt-0.5 size-5 shrink-0" />
-        <div>
-          <p className="font-semibold">
-            {offset > 0 ? t.clockAhead : t.clockBehind} {offsetText(offset, t)}
-          </p>
-          <p className="text-sm">{t.clockFix}</p>
-        </div>
-      </div>
+      <Warning title={`${offset > 0 ? t.clockAhead : t.clockBehind} ${offsetText(offset, t)}`}>{t.clockFix}</Warning>
     );
   }
   const Icon = offset === null ? CircleDashed : CircleCheck;
@@ -93,6 +97,11 @@ export default async function DevicesPage() {
                   {hasKey ? `${t.keyActive}: ${when(device.keyCreatedAt!)}` : t.noKey}
                 </p>
                 <Clock offset={device.clockOffsetSeconds} t={t} />
+                {DEVICE_PROBLEMS.filter((p) => device.problems.includes(p)).map((p) => (
+                  <Warning key={p} title={t[`problem_${p}`]}>
+                    {t[`problemHelp_${p}`]}
+                  </Warning>
+                ))}
                 {device.active && hasKey && <PiStatus devices={[device]} t={t} showOnline />}
                 <div className="flex flex-wrap gap-2">
                   <CreateKeyButton device={info} hasKey={hasKey} />
