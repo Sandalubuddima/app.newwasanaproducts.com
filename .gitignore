@@ -1,0 +1,15 @@
+/node_modules
+/coverage
+/.next/
+/out/
+/build
+/src/generated/
+.DS_Store
+*.pem
+*.log
+*.tsbuildinfo
+next-env.d.ts
+
+# secrets: only the placeholder file is committed
+.env*
+!.env.example

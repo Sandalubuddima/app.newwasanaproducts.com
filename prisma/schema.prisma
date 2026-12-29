@@ -1,0 +1,260 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────── Login (Better Auth) ─────────────
+
+enum Role {
+  OWNER
+  MANAGER
+  ACCOUNTANT
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          Role      @default(ACCOUNTANT)
+  active        Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  sessions      Session[]
+  accounts      Account[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+// ───────────── People and schedule ─────────────
+
+/// Times are minutes after midnight in Asia/Colombo. If end <= start the shift crosses midnight.
+model Shift {
+  id           String            @id @default(cuid())
+  name         String            @unique
+  startMinute  Int
+  endMinute    Int
+  breakMinutes Int               @default(0)
+  graceMinutes Int               @default(0)
+  /// 0 = Sunday … 6 = Saturday
+  workingDays  Int[]
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  employees    Employee[]
+  days         DailyAttendance[]
+}
+
+model Holiday {
+  id        String   @id @default(cuid())
+  date      DateTime @unique @db.Date
+  name      String
+  createdAt DateTime @default(now())
+}
+
+/// Salary data is deliberately not here: payroll will add its own tables keyed on employeeId.
+model Employee {
+  id            String                 @id @default(cuid())
+  employeeNo    String                 @unique
+  deviceUserId  String                 @unique
+  name          String
+  nic           String?                @unique
+  phone         String?
+  job           String?
+  joinDate      DateTime               @db.Date
+  active        Boolean                @default(true)
+  /// Last working date, set when the employee is made inactive. No attendance is expected after it.
+  inactiveSince DateTime?              @db.Date
+  shiftId       String
+  shift         Shift                  @relation(fields: [shiftId], references: [id])
+  createdAt     DateTime               @default(now())
+  updatedAt     DateTime               @updatedAt
+  days          DailyAttendance[]
+  corrections   AttendanceCorrection[]
+  targets       DailyTarget[]
+}
+
+// ───────────── Attendance ─────────────
+
+model Device {
+  id           String       @id @default(cuid())
+  serial       String       @unique
+  name         String
+  active       Boolean      @default(true)
+  lastSeenAt   DateTime?    @db.Timestamptz(3)
+  createdAt    DateTime     @default(now())
+  punches      PunchEvent[]
+}
+
+/// Raw device data. A database trigger blocks UPDATE and DELETE.
+model PunchEvent {
+  id           String   @id @default(cuid())
+  deviceId     String
+  device       Device   @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  eventId      String
+  deviceUserId String
+  punchedAt    DateTime @db.Timestamptz(3)
+  receivedAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([deviceId, eventId])
+  @@index([deviceUserId, punchedAt])
+  @@index([punchedAt])
+}
+
+enum DayType {
+  WORKING
+  OFF
+  HOLIDAY
+}
+
+enum AttendanceStatus {
+  /// Shift has not started (or grace has not passed) and there is no punch yet
+  PENDING
+  /// At work now
+  IN
+  PRESENT
+  ABSENT
+  /// The day is over with only one punch
+  MISSING_OUT
+  /// Weekly off day or holiday with no punches
+  OFF
+}
+
+/// Calculated from PunchEvent + AttendanceCorrection. Safe to recalculate at any time.
+/// Payroll will read this table; amounts are whole minutes.
+model DailyAttendance {
+  id                String           @id @default(cuid())
+  employeeId        String
+  employee          Employee         @relation(fields: [employeeId], references: [id])
+  /// The date the shift starts on, in Asia/Colombo
+  date              DateTime         @db.Date
+  /// The shift used for this day, so changing an employee's shift does not rewrite history
+  shiftId           String
+  shift             Shift            @relation(fields: [shiftId], references: [id])
+  dayType           DayType
+  status            AttendanceStatus
+  firstIn           DateTime?        @db.Timestamptz(3)
+  lastOut           DateTime?        @db.Timestamptz(3)
+  punchCount        Int              @default(0)
+  workedMinutes     Int              @default(0)
+  lateMinutes       Int              @default(0)
+  earlyLeaveMinutes Int              @default(0)
+  otMinutes         Int              @default(0)
+  corrected         Boolean          @default(false)
+  /// False while punches for this day can still arrive
+  final             Boolean          @default(false)
+  calculatedAt      DateTime         @db.Timestamptz(3)
+
+  @@unique([employeeId, date])
+  @@index([date, status])
+}
+
+/// The current manual correction for a day. Every change is also written to AuditLog.
+model AttendanceCorrection {
+  id         String    @id @default(cuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  date       DateTime  @db.Date
+  inAt       DateTime  @db.Timestamptz(3)
+  outAt      DateTime? @db.Timestamptz(3)
+  reason     String
+  byUserId   String
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([employeeId, date])
+}
+
+// ───────────── Targets ─────────────
+
+model Product {
+  id        String        @id @default(cuid())
+  name      String        @unique
+  unit      String
+  active    Boolean       @default(true)
+  createdAt DateTime      @default(now())
+  targets   DailyTarget[]
+}
+
+model DailyTarget {
+  id           String   @id @default(cuid())
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id])
+  productId    String
+  product      Product  @relation(fields: [productId], references: [id])
+  date         DateTime @db.Date
+  targetQty    Decimal  @db.Decimal(12, 2)
+  completedQty Decimal  @default(0) @db.Decimal(12, 2)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([employeeId, productId, date])
+  @@index([date])
+}
+
+// ───────────── Audit ─────────────
+
+/// Append only (a database trigger blocks UPDATE and DELETE).
+/// The actor's name is copied so the log stays readable if the user is removed.
+model AuditLog {
+  id        String   @id @default(cuid())
+  at        DateTime @default(now()) @db.Timestamptz(3)
+  actorId   String
+  actorName String
+  action    String
+  entity    String
+  entityId  String
+  /// Human readable subject, e.g. "E001 Nimal · 2026-12-28"
+  label     String
+  reason    String?
+  before    Json?
+  after     Json?
+
+  @@index([at])
+  @@index([entity, entityId])
+}
