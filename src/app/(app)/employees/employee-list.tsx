@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarDays, SearchX } from "lucide-react";
+import { CalendarDays, SearchX, WalletCards } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 import { Message } from "@/components/message";
@@ -11,9 +11,9 @@ import { cn } from "@/lib/utils";
 import { ActiveButton, EmployeeDialog, type EmployeeRow } from "./employee-dialog";
 import { SyncStatus } from "./sync-status";
 
-type Props = { employees: EmployeeRow[]; shifts: { id: string; name: string }[]; today: string; canEdit: boolean; canLink: boolean };
+type Props = { employees: EmployeeRow[]; shifts: { id: string; name: string }[]; today: string; canEdit: boolean; canLink: boolean; canSeePay: boolean };
 
-export function EmployeeList({ employees, shifts, today, canEdit, canLink }: Props) {
+export function EmployeeList({ employees, shifts, today, canEdit, canLink, canSeePay }: Props) {
   const { t } = useI18n();
   const [search, setSearch] = useState("");
   const needle = search.trim().toLowerCase();
@@ -43,6 +43,7 @@ export function EmployeeList({ employees, shifts, today, canEdit, canLink }: Pro
             </div>
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
               {[
+                [t.section, e.sectionName ?? t.noSection],
                 [t.shift, e.shiftName],
                 [t.deviceUserId, e.deviceUserId],
                 [t.phone, e.phone],
@@ -63,6 +64,12 @@ export function EmployeeList({ employees, shifts, today, canEdit, canLink }: Pro
                 <CalendarDays aria-hidden />
                 {t.viewAttendance}
               </Link>
+              {canSeePay && (
+                <Link href={`/pay/employee/${e.id}`} className={buttonVariants({ variant: "secondary", size: "sm" })}>
+                  <WalletCards aria-hidden />
+                  {t.viewPay}
+                </Link>
+              )}
               {canEdit && <EmployeeDialog employee={e} shifts={shifts} today={today} canLink={canLink} />}
               {canEdit && <ActiveButton employee={e} />}
             </div>

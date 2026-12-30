@@ -20,6 +20,7 @@ export type EmployeeRow = {
   active: boolean;
   shiftId: string;
   shiftName: string;
+  sectionName: string | null;
   sync: EmployeeSync[];
 };
 

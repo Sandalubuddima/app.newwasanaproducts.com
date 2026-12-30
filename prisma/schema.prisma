@@ -98,7 +98,7 @@ model Holiday {
   createdAt DateTime @default(now())
 }
 
-/// Salary data is deliberately not here: payroll will add its own tables keyed on employeeId.
+/// Pay is deliberately not here: basic and section are dated rows in PayValue.
 model Employee {
   id             String                 @id @default(cuid())
   employeeNo     String                 @unique
@@ -123,6 +123,11 @@ model Employee {
   targets        DailyTarget[]
   deviceLinks    DeviceUserLink[]
   deviceJobs     DeviceJob[]
+  payValues      PayValue[]
+  payMoves       PaySectionMove[]
+  payDecisions   PayDecision[]
+  payEntries     PayEntry[]
+  production     ProductionWorker[]
 }
 
 /// Another device user ID of the same person, for example after being enrolled again.
@@ -132,11 +137,11 @@ model DeviceUserLink {
   employeeId   String
   employee     Employee @relation(fields: [employeeId], references: [id])
   createdAt    DateTime @default(now())
-
-  @@index([employeeId])
   /// Our own earlier ID, kept when the owner linked another. Nobody confirmed who has it on the
   /// machine, so a user there with another name must not be deleted.
   automatic    Boolean  @default(false)
+
+  @@index([employeeId])
 }
 
 // ───────────── Attendance ─────────────
@@ -348,6 +353,241 @@ model DailyTarget {
 
   @@unique([employeeId, productId, date])
   @@index([date])
+}
+
+// ───────────── Sections and pay ─────────────
+// No amount, rate or time has a default in the code: they are all rows in PayValue.
+// Money is whole cents.
+
+/// A part of the company with its own way of paying. Its method, times and amounts are in PayValue.
+model PaySection {
+  id         String            @id @default(cuid())
+  name       String            @unique
+  nameSi     String?
+  sort       Int               @default(autoincrement())
+  createdAt  DateTime          @default(now()) @db.Timestamptz(3)
+  items      PayItem[]
+  values     PayValue[]
+  moves      PaySectionMove[]
+  production ProductionEntry[]
+  days       PayDay[]
+  entries    PayEntry[]
+}
+
+/// Something that is made and paid for: a papadam variety, a flour bag.
+model PayItem {
+  id            String            @id @default(cuid())
+  sectionId     String
+  section       PaySection        @relation(fields: [sectionId], references: [id])
+  name          String
+  nameSi        String?
+  /// Empty when the name already says it, e.g. "Bundle"
+  unit          String?
+  sort          Int               @default(autoincrement())
+  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  values        PayValue[]
+  production    ProductionEntry[]
+  confirmations PayConfirmation[]
+
+  @@unique([sectionId, name])
+}
+
+/// One change of one pay setting. Append only (a database trigger blocks UPDATE and DELETE).
+/// The value on a day is the row with the latest startDate up to that day; on the same date the
+/// highest seq wins. The keys are listed in src/services/pay-values.ts.
+model PayValue {
+  id         String      @id @default(cuid())
+  seq        Int         @unique @default(autoincrement())
+  key        String
+  /// At most one of these three is set; none = the whole company
+  sectionId  String?
+  section    PaySection? @relation(fields: [sectionId], references: [id])
+  itemId     String?
+  item       PayItem?    @relation(fields: [itemId], references: [id])
+  employeeId String?
+  employee   Employee?   @relation(fields: [employeeId], references: [id])
+  /// null = "Not set" from this date
+  value      String?
+  /// The value on startDate before this change
+  oldValue   String?
+  startDate  DateTime    @db.Date
+  note       String?
+  byUserId   String
+  byName     String
+  createdAt  DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@index([key, startDate])
+  @@index([employeeId])
+}
+
+/// A setting the company still has to confirm. Days it affects cannot be locked until then.
+model PayConfirmation {
+  id          String    @id
+  topic       String
+  itemId      String?   @unique
+  item        PayItem?  @relation(fields: [itemId], references: [id])
+  confirmedAt DateTime? @db.Timestamptz(3)
+  byUserId    String?
+  byName      String?
+}
+
+/// An employee works in another section for one day.
+model PaySectionMove {
+  id         String     @id @default(cuid())
+  employeeId String
+  employee   Employee   @relation(fields: [employeeId], references: [id])
+  date       DateTime   @db.Date
+  sectionId  String
+  section    PaySection @relation(fields: [sectionId], references: [id])
+  reason     String
+  byUserId   String
+  byName     String
+  updatedAt  DateTime   @updatedAt
+
+  @@unique([employeeId, date])
+}
+
+enum PayDecisionKind {
+  FULL
+  HALF
+  /// Counted as not present
+  NONE
+  /// An amount typed by the owner
+  AMOUNT
+}
+
+/// How to pay a day the attendance alone cannot decide. Every change is also in AuditLog.
+model PayDecision {
+  id         String          @id @default(cuid())
+  employeeId String
+  employee   Employee        @relation(fields: [employeeId], references: [id])
+  date       DateTime        @db.Date
+  kind       PayDecisionKind
+  cents      Int?
+  reason     String
+  byUserId   String
+  byName     String
+  updatedAt  DateTime        @updatedAt
+
+  @@unique([employeeId, date])
+}
+
+/// A quantity made on a day. Without workers it belongs to the whole group; with several workers it is shared equally.
+model ProductionEntry {
+  id        String             @id @default(cuid())
+  sectionId String
+  section   PaySection         @relation(fields: [sectionId], references: [id])
+  itemId    String
+  item      PayItem            @relation(fields: [itemId], references: [id])
+  date      DateTime           @db.Date
+  quantity  Decimal            @db.Decimal(12, 2)
+  byUserId  String
+  createdAt DateTime           @default(now()) @db.Timestamptz(3)
+  workers   ProductionWorker[]
+
+  @@index([date, sectionId])
+}
+
+model ProductionWorker {
+  entryId    String
+  entry      ProductionEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee        @relation(fields: [employeeId], references: [id])
+
+  @@id([entryId, employeeId])
+  @@index([employeeId])
+}
+
+enum PayDayStatus {
+  DRAFT
+  APPROVED
+  LOCKED
+}
+
+/// One section on one day. No row = draft.
+model PayDay {
+  id         String         @id @default(cuid())
+  sectionId  String
+  section    PaySection     @relation(fields: [sectionId], references: [id])
+  date       DateTime       @db.Date
+  status     PayDayStatus   @default(DRAFT)
+  /// Grows with every production change, so two people cannot overwrite each other
+  version    Int            @default(0)
+  /// The full calculation with a copy of every value used, from the moment of approval.
+  /// A database trigger keeps it unchanged once the day is locked.
+  result     Json?
+  approvedAt DateTime?      @db.Timestamptz(3)
+  approvedBy String?
+  lockedAt   DateTime?      @db.Timestamptz(3)
+  lockedBy   String?
+  changes    PayDayChange[]
+
+  @@unique([sectionId, date])
+  @@index([date, status])
+}
+
+/// The owner's answer to a difference found on an approved or locked day. Append only.
+model PayDayChange {
+  id        String   @id @default(cuid())
+  seq       Int      @unique @default(autoincrement())
+  payDayId  String
+  payDay    PayDay   @relation(fields: [payDayId], references: [id])
+  accepted  Boolean
+  /// The new calculation that was accepted or rejected
+  result    Json
+  reason    String
+  byUserId  String
+  byName    String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([payDayId])
+}
+
+enum PayEntryKind {
+  ADVANCE
+  PLUS
+  MINUS
+  /// Balance from before this system
+  OPENING
+  /// Moves a running balance to pay
+  SETTLEMENT
+  /// An accepted difference on an approved or locked day
+  DAY_CHANGE
+}
+
+enum PayAccount {
+  PAY
+  RUNNING
+}
+
+/// Money that does not come from a day's calculation. Append only: a mistake is undone by a second row.
+model PayEntry {
+  id         String       @id @default(cuid())
+  seq        Int          @unique @default(autoincrement())
+  date       DateTime     @db.Date
+  account    PayAccount
+  kind       PayEntryKind
+  /// Which part of the pay a DAY_CHANGE belongs to: base, hours or piece
+  component  String?
+  /// null = the whole group
+  employeeId String?
+  employee   Employee?    @relation(fields: [employeeId], references: [id])
+  /// Set for every RUNNING row: each section has its own running account
+  sectionId  String?
+  section    PaySection?  @relation(fields: [sectionId], references: [id])
+  /// Plus = to the employee
+  cents      Int
+  reason     String
+  /// The row this one undoes
+  reversesId String?      @unique
+  reverses   PayEntry?    @relation("undo", fields: [reversesId], references: [id])
+  reversedBy PayEntry?    @relation("undo")
+  byUserId   String
+  byName     String
+  createdAt  DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([employeeId, date])
+  @@index([sectionId, date])
 }
 
 // ───────────── Audit ─────────────

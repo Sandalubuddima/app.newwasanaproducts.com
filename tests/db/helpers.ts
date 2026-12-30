@@ -8,7 +8,8 @@ export const PASSWORD = "test-password-123";
 
 export async function wipe() {
   await db.$executeRawUnsafe(`TRUNCATE "User","Session","Account","Verification","Shift","Holiday","Employee",
-    "Device","PunchEvent","DailyAttendance","AttendanceCorrection","Product","DailyTarget","AuditLog","DeviceUserLink","PunchReview","DeviceJob","DeviceUser" CASCADE`);
+    "Device","PunchEvent","DailyAttendance","AttendanceCorrection","Product","DailyTarget","AuditLog","DeviceUserLink","PunchReview","DeviceJob","DeviceUser",
+    "PaySection","PayItem","PayValue","PayConfirmation","PaySectionMove","PayDecision","ProductionEntry","ProductionWorker","PayDay","PayDayChange","PayEntry" CASCADE`);
 }
 
 export const addUser = (role: Role) =>

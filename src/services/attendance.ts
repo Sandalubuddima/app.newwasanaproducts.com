@@ -41,7 +41,7 @@ export type DayResult = {
 };
 
 /** Shift start and end as instants. An end at or before the start is on the next day. */
-export function shiftTimes(date: DateString, shift: ShiftRule): { start: Date; end: Date } {
+export function shiftTimes(date: DateString, shift: Pick<ShiftRule, "startMinute" | "endMinute">): { start: Date; end: Date } {
   const crossesMidnight = shift.endMinute <= shift.startMinute;
   return {
     start: instantAt(date, shift.startMinute),

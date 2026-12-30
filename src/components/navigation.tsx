@@ -9,9 +9,12 @@ import {
   Fingerprint,
   History,
   LayoutDashboard,
+  Settings2,
+  SquarePen,
   Target,
   UserCog,
   Users,
+  WalletCards,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -26,10 +29,13 @@ type Item = { href: string; label: keyof Dictionary; short?: keyof Dictionary; i
 const MAIN: Item[] = [
   { href: "/", label: "dashboard", short: "home", icon: LayoutDashboard },
   { href: "/attendance", label: "attendance", icon: ClipboardCheck },
-  { href: "/targets", label: "targets", icon: Target },
+  { href: "/entry", label: "dailyEntry", short: "dailyEntryShort", icon: SquarePen, needs: "production:write" },
   { href: "/employees", label: "employees", short: "employeesShort", icon: Users },
 ];
+const PAY: Item = { href: "/pay", label: "pay", icon: WalletCards, needs: "pay:view" };
 const REST: Item[] = [
+  { href: "/pay-settings", label: "paySettings", icon: Settings2, needs: "pay:manage" },
+  { href: "/targets", label: "targets", icon: Target },
   { href: "/shifts", label: "shiftsHolidays", icon: CalendarClock },
   { href: "/punches", label: "checkPunches", icon: ClipboardList, needs: "attendance:write" },
   { href: "/devices", label: "devices", icon: Fingerprint, needs: "devices:manage" },
@@ -42,12 +48,17 @@ const MORE: Item = { href: "/more", label: "more", icon: Ellipsis };
 const isActive = (path: string, href: string) => (href === "/" ? path === "/" : path === href || path.startsWith(`${href}/`));
 const allowed = (role: Role) => (item: Item) => !item.needs || can(role, item.needs);
 
+/** Five places fit at the bottom of a phone. Whoever enters production gets that; the accountant gets pay there. */
+const enters = (role: Role) => can(role, "production:write");
+const mainFor = (role: Role) => (enters(role) ? MAIN : [...MAIN.slice(0, 2), PAY, ...MAIN.slice(3)]);
+const restFor = (role: Role) => (enters(role) ? [PAY, ...REST] : REST).filter(allowed(role));
+
 export function Sidebar({ role }: { role: Role }) {
   const { t } = useI18n();
   const path = usePathname();
   return (
     <nav className="grid gap-1">
-      {[...MAIN, ...REST].filter(allowed(role)).map(({ href, label, icon: Icon }) => {
+      {[...mainFor(role), ...restFor(role)].map(({ href, label, icon: Icon }) => {
         const active = isActive(path, href);
         return (
           <Link
@@ -68,13 +79,13 @@ export function Sidebar({ role }: { role: Role }) {
   );
 }
 
-export function BottomNav() {
+export function BottomNav({ role }: { role: Role }) {
   const { t } = useI18n();
   const path = usePathname();
-  const inMore = [MORE, ...REST].some((item) => isActive(path, item.href));
+  const inMore = [MORE, ...restFor(role)].some((item) => isActive(path, item.href));
   return (
     <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t bg-card pb-[env(safe-area-inset-bottom)] lg:hidden print:hidden">
-      {[...MAIN, MORE].map((item) => {
+      {[...mainFor(role), MORE].map((item) => {
         const active = item === MORE ? inMore : isActive(path, item.href);
         const Icon = item.icon;
         return (
@@ -102,7 +113,7 @@ export function MoreLinks({ role }: { role: Role }) {
   const { t } = useI18n();
   return (
     <ul className="divide-y rounded-xl border bg-card">
-      {REST.filter(allowed(role)).map(({ href, label, icon: Icon }) => (
+      {restFor(role).map(({ href, label, icon: Icon }) => (
         <li key={href}>
           <Link href={href} className="flex min-h-14 items-center gap-3 px-4 font-medium">
             <Icon aria-hidden className="size-5 text-primary" />

@@ -28,7 +28,7 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
         </header>
         <main className="mx-auto max-w-7xl px-4 pt-5 pb-28 lg:px-8 lg:pt-8 lg:pb-10">{children}</main>
       </div>
-      <BottomNav />
+      <BottomNav role={user.role} />
     </div>
   );
 }

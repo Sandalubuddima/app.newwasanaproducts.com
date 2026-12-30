@@ -4,15 +4,21 @@ import { PageHeader } from "@/components/page";
 import type { Dictionary } from "@/i18n";
 import { dayAndMonth } from "@/i18n/format";
 import { getI18n } from "@/i18n/server";
+import { PAY_ENTITIES } from "@/server/audit";
 import { db } from "@/server/db";
 import { requirePage } from "@/server/session";
+import { nameIn, showValue, signed } from "@/services/pay-text";
+import type { Topic, ValueKey } from "@/services/pay-values";
+import { can } from "@/services/permissions";
 import { colomboDate, colomboTime } from "@/services/time";
 
 export default async function AuditPage() {
-  await requirePage("audit:view");
-  const [{ t, lang }, entries] = await Promise.all([
+  const user = await requirePage("audit:view");
+  const seesPay = can(user.role, "pay:view");
+  const [{ t, lang }, entries, sections] = await Promise.all([
     getI18n(),
-    db.auditLog.findMany({ orderBy: { at: "desc" }, take: 100 }),
+    db.auditLog.findMany({ where: seesPay ? {} : { entity: { notIn: [...PAY_ENTITIES] } }, orderBy: { at: "desc" }, take: 100 }),
+    seesPay ? db.paySection.findMany({ select: { id: true, name: true, nameSi: true } }) : [],
   ]);
   const when = (value: Date) => `${dayAndMonth(colomboDate(value), lang)} ${colomboTime(value)}`;
   /** In/out times before and after an attendance correction. */
@@ -20,6 +26,12 @@ export default async function AuditPage() {
     const day = json as { firstIn?: string | null; lastOut?: string | null } | null;
     const show = (value?: string | null) => (value ? when(new Date(value)) : "–");
     return `${show(day?.firstIn)} / ${show(day?.lastOut)}`;
+  };
+  type Setting = { key?: ValueKey; value?: string | null; startDate?: string; topic?: string } | null;
+  const setting = (json: unknown) => {
+    const { key, value = null } = (json ?? {}) as NonNullable<Setting>;
+    const section = (id: string) => nameIn(lang, sections.find((s) => s.id === id) ?? { name: id, nameSi: null });
+    return key ? showValue(t, key, value, section) : "–";
   };
   return (
     <>
@@ -40,6 +52,20 @@ export default async function AuditPage() {
                 {(entry.action === "correct" || entry.action === "uncorrect") && (
                   <p className="text-sm text-muted-foreground tabular-nums">
                     {times(entry.before)} → {times(entry.after)}
+                  </p>
+                )}
+                {entry.entity === "payValue" && (
+                  <p className="text-sm break-words text-muted-foreground tabular-nums">
+                    {t[`value_${(entry.after as { key: ValueKey }).key}`]}: {setting(entry.before)} → {setting(entry.after)} ({t.startsOn}{" "}
+                    {(entry.after as { startDate: string }).startDate})
+                  </p>
+                )}
+                {entry.entity === "payConfirmation" && (
+                  <p className="text-sm text-muted-foreground">{t[`topic_${(entry.after as { topic: Topic }).topic}`]}</p>
+                )}
+                {entry.entity === "payEntry" && entry.action === "create" && (
+                  <p className="text-sm text-muted-foreground tabular-nums">
+                    {t[`entry_${(entry.after as { kind: "PLUS" }).kind}`]} {signed((entry.after as { cents: number }).cents)}
                   </p>
                 )}
                 {entry.reason && (

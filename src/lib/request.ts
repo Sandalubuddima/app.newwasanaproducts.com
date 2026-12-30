@@ -1,6 +1,6 @@
 import type { Dictionary } from "@/i18n";
 
-export type RequestResult = { ok: true } | { ok: false; message: string; fields: string[] };
+export type RequestResult = { ok: true; data: unknown } | { ok: false; code?: string; message: string; fields: string[] };
 
 /** Calls our API and turns error codes into text the user can read. */
 export async function sendJson(t: Dictionary, method: string, url: string, body?: unknown): Promise<RequestResult> {
@@ -14,8 +14,8 @@ export async function sendJson(t: Dictionary, method: string, url: string, body?
   } catch {
     return { ok: false, message: t.error_network, fields: [] };
   }
-  if (response.ok) return { ok: true };
+  if (response.ok) return { ok: true, data: await response.json().catch(() => null) };
   const data: { error?: string; fields?: string[] } = await response.json().catch(() => ({}));
   const key = `error_${data.error}` as keyof Dictionary;
-  return { ok: false, message: t[key] ?? t.error_server, fields: data.fields ?? [] };
+  return { ok: false, code: data.error, message: t[key] ?? t.error_server, fields: data.fields ?? [] };
 }

@@ -20,7 +20,7 @@ import { useI18n } from "@/i18n/client";
 import { sendJson, type RequestResult } from "@/lib/request";
 import { cn } from "@/lib/utils";
 
-const InvalidFields = createContext<string[]>([]);
+export const InvalidFields = createContext<string[]>([]);
 
 type FormDialogProps = {
   title: string;
@@ -152,8 +152,8 @@ export function SelectField({ label, name, help, className, ...props }: FieldPro
 
 export function CheckField({ label, ...props }: { label: string } & ComponentProps<"input">) {
   return (
-    <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border bg-card px-3 has-checked:border-primary has-checked:bg-secondary has-focus-visible:ring-3 has-focus-visible:ring-ring/50">
-      <input type="checkbox" className="size-5 accent-primary outline-none" {...props} />
+    <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border bg-card px-3 py-1 has-checked:border-primary has-checked:bg-secondary has-focus-visible:ring-3 has-focus-visible:ring-ring/50">
+      <input type="checkbox" className="size-5 shrink-0 accent-primary outline-none" {...props} />
       <span>{label}</span>
     </label>
   );

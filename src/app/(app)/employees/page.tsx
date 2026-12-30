@@ -8,25 +8,27 @@ import { buttonVariants } from "@/components/ui/button";
 import { getI18n } from "@/i18n/server";
 import { db } from "@/server/db";
 import { getEmployeeSync } from "@/server/device-jobs";
+import { getSectionNames } from "@/server/pay-queries";
 import { requirePage } from "@/server/session";
 import { can } from "@/services/permissions";
+import { nameIn } from "@/services/pay-text";
 import { colomboDate, fromDbDate } from "@/services/time";
 import { EmployeeDialog } from "./employee-dialog";
 import { EmployeeList } from "./employee-list";
 
 export default async function EmployeesPage() {
   const user = await requirePage();
-  const [{ t }, employees, shifts, devices] = await Promise.all([
+  const [{ t, lang }, employees, shifts, devices] = await Promise.all([
     getI18n(),
     db.employee.findMany({ include: { shift: true }, orderBy: [{ active: "desc" }, { employeeNo: "asc" }] }),
     db.shift.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
     db.device.findMany({ where: { active: true }, orderBy: { name: "asc" }, omit: { keyHash: true } }),
   ]);
-  const sync = await getEmployeeSync(employees);
+  const today = colomboDate(new Date());
+  const [sync, sectionOf] = await Promise.all([getEmployeeSync(employees), getSectionNames(today)]);
   const moving = [...sync.values()].flat().some((s) => s.state === "WAITING" || s.state === "SENDING");
   const canLink = can(user.role, "devices:manage");
   const canEdit = can(user.role, "employees:write");
-  const today = colomboDate(new Date());
   return (
     <>
       <AutoRefresh seconds={moving ? 5 : 20} />
@@ -56,12 +58,14 @@ export default async function EmployeesPage() {
             active: e.active,
             shiftId: e.shiftId,
             shiftName: shift.name,
+            sectionName: sectionOf.get(e.id) ? nameIn(lang, sectionOf.get(e.id)!) : null,
             sync: sync.get(e.id) ?? [],
           }))}
           shifts={shifts}
           today={today}
           canEdit={canEdit}
           canLink={canLink}
+          canSeePay={can(user.role, "pay:view")}
         />
       )}
     </>

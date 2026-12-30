@@ -11,14 +11,14 @@ import { cn } from "@/lib/utils";
 import { addDays, addMonths, isDateString, isMonthString } from "@/services/time";
 
 /** Previous / pick / next, kept in the URL so it can be shared and reloaded. */
-export function DateNav({ kind, value, max }: { kind: "date" | "month"; value: string; max?: string }) {
+export function DateNav({ kind, value, max, days = 1 }: { kind: "date" | "month"; value: string; max?: string; /** How far the arrows go, e.g. 7 for a week */ days?: number }) {
   const { t } = useI18n();
   const router = useRouter();
   const path = usePathname();
   const params = useSearchParams();
   const [pending, startTransition] = useTransition();
 
-  const step = kind === "date" ? addDays : addMonths;
+  const step = kind === "date" ? addDays : (month: string, count: number) => addMonths(month, Math.sign(count));
   const valid = kind === "date" ? isDateString : isMonthString;
   const link = (next: string) => {
     const query = new URLSearchParams(params);
@@ -26,12 +26,12 @@ export function DateNav({ kind, value, max }: { kind: "date" | "month"; value: s
     return `${path}?${query}`;
   };
   const arrow = cn(buttonVariants({ variant: "outline", size: "icon" }), "bg-card");
-  const next = step(value, 1);
-  const canGoNext = !max || next <= max;
+  const next = step(value, days);
+  const canGoNext = !max || next <= max || (days > 1 && value < max);
 
   return (
     <div className={cn("flex items-center gap-2", pending && "opacity-60")}>
-      <Link href={link(step(value, -1))} aria-label={t.previous} className={arrow}>
+      <Link href={link(step(value, -days))} aria-label={t.previous} className={arrow}>
         <ChevronLeft aria-hidden />
       </Link>
       <Input
@@ -50,7 +50,7 @@ export function DateNav({ kind, value, max }: { kind: "date" | "month"; value: s
         }}
       />
       {canGoNext ? (
-        <Link href={link(next)} aria-label={t.next} className={arrow}>
+        <Link href={link(max && next > max ? max : next)} aria-label={t.next} className={arrow}>
           <ChevronRight aria-hidden />
         </Link>
       ) : (
